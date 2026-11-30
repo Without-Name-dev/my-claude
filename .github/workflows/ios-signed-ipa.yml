@@ -112,10 +112,6 @@ jobs:
             -sdk iphoneos \
             -derivedDataPath build \
             -archivePath build/App.xcarchive \
-            CODE_SIGN_STYLE=Manual \
-            DEVELOPMENT_TEAM=DRZW96XQYC \
-            CODE_SIGN_IDENTITY="iPhone Distribution: Jacek Rutkowski (DRZW96XQYC)" \
-            PROVISIONING_PROFILE_SPECIFIER="$PROFILE_UUID" \
             ${EXTRA[@]+"${EXTRA[@]}"} \
             archive 2>&1 | tee "$BUILD_LOG"
           BUILD_STATUS=${PIPESTATUS[0]}
