@@ -71,8 +71,11 @@ jobs:
           test -n "$PROVISIONING_PROFILE_BASE64"
           CERT_PATH="$RUNNER_TEMP/shell-cert.p12"
           PROFILE_PATH="$RUNNER_TEMP/shell-profile.mobileprovision"
-          echo -n "$BUILD_CERTIFICATE_BASE64" | base64 --decode > "$CERT_PATH"
-          echo -n "$PROVISIONING_PROFILE_BASE64" | base64 --decode > "$PROFILE_PATH"
+          export CERT_PATH PROFILE_PATH
+          python3 -c 'import base64, os; open(os.environ["CERT_PATH"], "wb").write(base64.b64decode(os.environ["BUILD_CERTIFICATE_BASE64"]))'
+          python3 -c 'import base64, os; open(os.environ["PROFILE_PATH"], "wb").write(base64.b64decode(os.environ["PROVISIONING_PROFILE_BASE64"]))'
+          file "$CERT_PATH" "$PROFILE_PATH"
+          wc -c "$CERT_PATH" "$PROFILE_PATH"
 
           KEYCHAIN="$RUNNER_TEMP/shell-signing.keychain-db"
           security create-keychain -p "$KEYCHAIN_PASSWORD" "$KEYCHAIN"
