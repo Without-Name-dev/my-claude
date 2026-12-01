@@ -86,10 +86,11 @@ jobs:
           security list-keychain -d user -s "$KEYCHAIN" $(security list-keychains -d user | tr -d '"')
 
           mkdir -p "$HOME/Library/MobileDevice/Provisioning Profiles"
-          UUID=$(security cms -D -i "$PROFILE_PATH" | /usr/libexec/PlistBuddy -c "Print :UUID" /dev/stdin)
+          security cms -D -i "$PROFILE_PATH" > "$RUNNER_TEMP/profile.plist"
+          UUID=$(/usr/libexec/PlistBuddy -c "Print :UUID" "$RUNNER_TEMP/profile.plist")
           cp "$PROFILE_PATH" "$HOME/Library/MobileDevice/Provisioning Profiles/$UUID.mobileprovision"
           echo "PROFILE_UUID=$UUID" >> "$GITHUB_ENV"
-          security cms -D -i "$PROFILE_PATH" | /usr/libexec/PlistBuddy -c "Print :Entitlements:application-identifier" /dev/stdin
+          /usr/libexec/PlistBuddy -c "Print :Entitlements:application-identifier" "$RUNNER_TEMP/profile.plist"
 
       - name: Install dependencies
         working-directory: apps/ios-shell
@@ -226,7 +227,8 @@ jobs:
           echo "bundle id: $BUNDLE_ID"
           test "$BUNDLE_ID" = "app.jade5197.gypsum9420"
           test -d "$APP_DIR/_CodeSignature"
-          security cms -D -i "$APP_DIR/embedded.mobileprovision" | /usr/libexec/PlistBuddy -c "Print :UUID" /dev/stdin > "$RUNNER_TEMP/embedded-uuid"
+          security cms -D -i "$APP_DIR/embedded.mobileprovision" > "$RUNNER_TEMP/embedded.plist"
+          /usr/libexec/PlistBuddy -c "Print :UUID" "$RUNNER_TEMP/embedded.plist" > "$RUNNER_TEMP/embedded-uuid"
           echo "embedded profile: $(cat "$RUNNER_TEMP/embedded-uuid")"
           test "$(cat "$RUNNER_TEMP/embedded-uuid")" = "$PROFILE_UUID"
           codesign -dv "$APP_DIR" 2>&1 | grep -E 'Authority|TeamIdentifier' | head -4
