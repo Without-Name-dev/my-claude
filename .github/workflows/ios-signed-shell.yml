@@ -4,7 +4,8 @@ name: iOS signed shell IPA
 # distribution certificate/profile stored in repository secrets, so the phone
 # can install the .ipa without Sideloadly.
 #
-# Required repository secrets (distribution material for team 4YC6W65CQN):
+# Required repository secrets (distribution material for team DRZW96XQYC,
+# App ID app.eggplant3398.jade5994):
 #   SHELL_BUILD_CERTIFICATE_BASE64     base64 of the .p12 (certificate + key)
 #   SHELL_P12_PASSWORD                 password for that .p12
 #   SHELL_PROVISIONING_PROFILE_BASE64  base64 of the .mobileprovision
@@ -90,6 +91,7 @@ jobs:
           UUID=$(/usr/libexec/PlistBuddy -c "Print :UUID" "$RUNNER_TEMP/profile.plist")
           cp "$PROFILE_PATH" "$HOME/Library/MobileDevice/Provisioning Profiles/$UUID.mobileprovision"
           echo "PROFILE_UUID=$UUID" >> "$GITHUB_ENV"
+          echo "TEAM_ID=DRZW96XQYC" >> "$GITHUB_ENV"
 
           IDENTITY=$(security find-identity -v -p codesigning "$KEYCHAIN" | sed -n 's/.*"\(.*\)"/\1/p' | head -1)
           if [ -z "$IDENTITY" ]; then
@@ -105,14 +107,15 @@ jobs:
         run: npm install --no-audit --no-fund
 
       - name: Use the signed bundle id
-        # The distribution profile is issued for app.jade5197.gypsum9420, so the
+        # The distribution profile is issued for app.eggplant3398.jade5994, so the
         # shell must ship under that App ID to be signed and to upgrade the
         # build already installed on the phone.
         working-directory: apps/ios-shell
         run: |
           set -euo pipefail
-          sed -i '' "s/appId: 'app.jade5197.ccremote'/appId: 'app.jade5197.gypsum9420'/" capacitor.config.ts
+          sed -i '' "s/appId: 'app.jade5197.ccremote'/appId: 'app.eggplant3398.jade5994'/" capacitor.config.ts
           grep appId capacitor.config.ts
+          echo "BUNDLE_ID=app.eggplant3398.jade5994" >> "$GITHUB_ENV"
 
       - name: Add the iOS platform
         working-directory: apps/ios-shell
@@ -133,14 +136,47 @@ jobs:
         run: |
           set -euo pipefail
           PLIST="ios/App/App/Info.plist"
-          /usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString 2.3.0" "$PLIST"
-          /usr/libexec/PlistBuddy -c "Set :CFBundleVersion 50" "$PLIST"
+          /usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString 9.9.18" "$PLIST"
+          /usr/libexec/PlistBuddy -c "Set :CFBundleVersion 1009" "$PLIST"
           /usr/libexec/PlistBuddy -c "Add :NSAppTransportSecurity dict" "$PLIST" 2>/dev/null || true
           /usr/libexec/PlistBuddy -c "Set :NSAppTransportSecurity:NSAllowsArbitraryLoads true" "$PLIST" 2>/dev/null || \
             /usr/libexec/PlistBuddy -c "Add :NSAppTransportSecurity:NSAllowsArbitraryLoads bool true" "$PLIST"
           /usr/libexec/PlistBuddy -c "Set :CFBundleDisplayName My Claude" "$PLIST" 2>/dev/null || \
             /usr/libexec/PlistBuddy -c "Add :CFBundleDisplayName string My Claude" "$PLIST"
           /usr/libexec/PlistBuddy -c "Print :CFBundleIdentifier" "$PLIST"
+
+      - name: Pin manual signing to the App target
+        working-directory: apps/ios-shell
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import os, re
+          bundle_id = os.environ["BUNDLE_ID"]
+          identity = os.environ["SIGN_IDENTITY"]
+          team = os.environ["TEAM_ID"]
+          profile = os.environ["PROFILE_UUID"]
+          path = "ios/App/App.xcodeproj/project.pbxproj"
+          text = open(path, encoding="utf-8").read()
+          pattern = re.compile(r"(buildSettings = \{)([^}]*PRODUCT_BUNDLE_IDENTIFIER = " + re.escape(bundle_id) + r";[^}]*)(\};)", re.S)
+          def fix(match):
+              body = match.group(2)
+              for key in ("CODE_SIGN_STYLE", "CODE_SIGN_IDENTITY", "DEVELOPMENT_TEAM", "PROVISIONING_PROFILE_SPECIFIER"):
+                  body = re.sub(r"\n[ \t]*" + key + r" = [^\n]*;", "", body)
+              settings = (
+                  "\n\t\t\t\tCODE_SIGN_STYLE = Manual;"
+                  '\n\t\t\t\tCODE_SIGN_IDENTITY = "' + identity + '";'
+                  "\n\t\t\t\tDEVELOPMENT_TEAM = " + team + ";"
+                  '\n\t\t\t\tPROVISIONING_PROFILE_SPECIFIER = "' + profile + '";'
+              )
+              return match.group(1) + settings + body + match.group(3)
+          patched, count = pattern.subn(fix, text)
+          if count != 2:
+              raise SystemExit(f"expected 2 App build configurations, patched {count}")
+          patched = patched.replace("ProvisioningStyle = Automatic;", "ProvisioningStyle = Manual;")
+          open(path, "w", encoding="utf-8").write(patched)
+          print("patched signing settings in", count, "App configurations")
+          PY
+          grep -n "CODE_SIGN_STYLE\|CODE_SIGN_IDENTITY\|DEVELOPMENT_TEAM\|PROVISIONING_PROFILE_SPECIFIER\|ProvisioningStyle" ios/App/App.xcodeproj/project.pbxproj
 
       - name: Archive (manual signing)
         working-directory: apps/ios-shell
@@ -155,10 +191,6 @@ jobs:
             -sdk iphoneos \
             -derivedDataPath build \
             -archivePath build/App.xcarchive \
-            DEVELOPMENT_TEAM=4YC6W65CQN \
-            CODE_SIGN_STYLE=Manual \
-            CODE_SIGN_IDENTITY="$SIGN_IDENTITY" \
-            PROVISIONING_PROFILE_SPECIFIER="$PROFILE_UUID" \
             archive 2>&1 | tee "$BUILD_LOG"
           BUILD_STATUS=${PIPESTATUS[0]}
           set -e
@@ -202,14 +234,14 @@ jobs:
             <key>signingStyle</key>
             <string>manual</string>
             <key>teamID</key>
-            <string>4YC6W65CQN</string>
+            <string>$TEAM_ID</string>
             <key>compileBitcode</key>
             <false/>
             <key>stripSwiftSymbols</key>
             <true/>
             <key>provisioningProfiles</key>
             <dict>
-              <key>app.jade5197.gypsum9420</key>
+              <key>$BUNDLE_ID</key>
               <string>$PROFILE_UUID</string>
             </dict>
           </dict>
@@ -232,9 +264,9 @@ jobs:
           unzip -oq "$IPA_PATH" -d "$RUNNER_TEMP/verify"
           APP_DIR=$(find "$RUNNER_TEMP/verify/Payload" -maxdepth 1 -name '*.app' | head -1)
           test -n "$APP_DIR"
-          BUNDLE_ID=$(/usr/libexec/PlistBuddy -c "Print :CFBundleIdentifier" "$APP_DIR/Info.plist")
-          echo "bundle id: $BUNDLE_ID"
-          test "$BUNDLE_ID" = "app.jade5197.gypsum9420"
+          IPA_BUNDLE_ID=$(/usr/libexec/PlistBuddy -c "Print :CFBundleIdentifier" "$APP_DIR/Info.plist")
+          echo "bundle id: $IPA_BUNDLE_ID"
+          test "$IPA_BUNDLE_ID" = "$BUNDLE_ID"
           test -d "$APP_DIR/_CodeSignature"
           security cms -D -i "$APP_DIR/embedded.mobileprovision" > "$RUNNER_TEMP/embedded.plist"
           /usr/libexec/PlistBuddy -c "Print :UUID" "$RUNNER_TEMP/embedded.plist" > "$RUNNER_TEMP/embedded-uuid"
