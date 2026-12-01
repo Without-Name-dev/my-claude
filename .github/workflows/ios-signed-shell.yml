@@ -1,0 +1,248 @@
+name: iOS signed shell IPA
+
+# Builds the Capacitor shell (apps/ios-shell) and signs it with the ad-hoc
+# distribution certificate/profile stored in repository secrets, so the phone
+# can install the .ipa without Sideloadly.
+#
+# Required repository secrets (distribution material for team 4YC6W65CQN):
+#   SHELL_BUILD_CERTIFICATE_BASE64     base64 of the .p12 (certificate + key)
+#   SHELL_P12_PASSWORD                 password for that .p12
+#   SHELL_PROVISIONING_PROFILE_BASE64  base64 of the .mobileprovision
+#   SHELL_KEYCHAIN_PASSWORD            any random string for the temp keychain
+#
+# The shell keeps loading the deployed web UI, so the phone and the browser
+# share the same page and the same /web API.
+
+on:
+  push:
+    branches:
+      - main
+    paths:
+      - "apps/ios-shell/**"
+      - ".github/workflows/ios-signed-shell.yml"
+  workflow_dispatch:
+    inputs:
+      runner:
+        description: "macOS runner label (macos-26 / macos-latest)"
+        required: false
+        default: "macos-26"
+
+permissions:
+  contents: write
+  checks: write
+
+concurrency:
+  group: ios-signed-shell
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ${{ inputs.runner || 'macos-26' }}
+    timeout-minutes: 45
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Select newest Xcode
+        run: |
+          echo "Installed Xcodes:"
+          ls -d /Applications/Xcode*.app 2>/dev/null || true
+          NEWEST=$(ls -d /Applications/Xcode*.app 2>/dev/null | sort -V | tail -1)
+          if [ -n "$NEWEST" ]; then sudo xcode-select -s "$NEWEST"; fi
+          xcodebuild -version
+
+      - name: Ensure CocoaPods
+        run: command -v pod >/dev/null 2>&1 || sudo gem install cocoapods --no-document
+
+      - name: Set up Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Install the signing assets
+        env:
+          BUILD_CERTIFICATE_BASE64: ${{ secrets.SHELL_BUILD_CERTIFICATE_BASE64 }}
+          P12_PASSWORD: ${{ secrets.SHELL_P12_PASSWORD }}
+          PROVISIONING_PROFILE_BASE64: ${{ secrets.SHELL_PROVISIONING_PROFILE_BASE64 }}
+          KEYCHAIN_PASSWORD: ${{ secrets.SHELL_KEYCHAIN_PASSWORD }}
+        run: |
+          set -euo pipefail
+          test -n "$BUILD_CERTIFICATE_BASE64"
+          test -n "$PROVISIONING_PROFILE_BASE64"
+          CERT_PATH="$RUNNER_TEMP/shell-cert.p12"
+          PROFILE_PATH="$RUNNER_TEMP/shell-profile.mobileprovision"
+          echo -n "$BUILD_CERTIFICATE_BASE64" | base64 --decode > "$CERT_PATH"
+          echo -n "$PROVISIONING_PROFILE_BASE64" | base64 --decode > "$PROFILE_PATH"
+
+          KEYCHAIN="$RUNNER_TEMP/shell-signing.keychain-db"
+          security create-keychain -p "$KEYCHAIN_PASSWORD" "$KEYCHAIN"
+          security set-keychain-settings -lut 21600 "$KEYCHAIN"
+          security unlock-keychain -p "$KEYCHAIN_PASSWORD" "$KEYCHAIN"
+          security import "$CERT_PATH" -P "$P12_PASSWORD" -A -t cert -f pkcs12 -k "$KEYCHAIN"
+          security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$KEYCHAIN_PASSWORD" "$KEYCHAIN" >/dev/null
+          security list-keychain -d user -s "$KEYCHAIN" $(security list-keychains -d user | tr -d '"')
+
+          mkdir -p "$HOME/Library/MobileDevice/Provisioning Profiles"
+          UUID=$(security cms -D -i "$PROFILE_PATH" | /usr/libexec/PlistBuddy -c "Print :UUID" /dev/stdin)
+          cp "$PROFILE_PATH" "$HOME/Library/MobileDevice/Provisioning Profiles/$UUID.mobileprovision"
+          echo "PROFILE_UUID=$UUID" >> "$GITHUB_ENV"
+          security cms -D -i "$PROFILE_PATH" | /usr/libexec/PlistBuddy -c "Print :Entitlements:application-identifier" /dev/stdin
+
+      - name: Install dependencies
+        working-directory: apps/ios-shell
+        run: npm install --no-audit --no-fund
+
+      - name: Use the signed bundle id
+        # The distribution profile is issued for app.jade5197.gypsum9420, so the
+        # shell must ship under that App ID to be signed and to upgrade the
+        # build already installed on the phone.
+        working-directory: apps/ios-shell
+        run: |
+          set -euo pipefail
+          sed -i '' "s/appId: 'app.jade5197.ccremote'/appId: 'app.jade5197.gypsum9420'/" capacitor.config.ts
+          grep appId capacitor.config.ts
+
+      - name: Add the iOS platform
+        working-directory: apps/ios-shell
+        run: |
+          set -x
+          test -d ios || npx cap add ios 2>&1 | tee "$RUNNER_TEMP/cap-add.log"
+          npx cap sync ios 2>&1 | tee "$RUNNER_TEMP/cap-sync.log"
+
+      - name: Apply the app icon and splash
+        working-directory: apps/ios-shell
+        run: |
+          set -euo pipefail
+          test -d native/Assets.xcassets
+          cp -R native/Assets.xcassets/. ios/App/App/Assets.xcassets/
+
+      - name: Set version and transport
+        working-directory: apps/ios-shell
+        run: |
+          set -euo pipefail
+          PLIST="ios/App/App/Info.plist"
+          /usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString 2.3.0" "$PLIST"
+          /usr/libexec/PlistBuddy -c "Set :CFBundleVersion 50" "$PLIST"
+          /usr/libexec/PlistBuddy -c "Add :NSAppTransportSecurity dict" "$PLIST" 2>/dev/null || true
+          /usr/libexec/PlistBuddy -c "Set :NSAppTransportSecurity:NSAllowsArbitraryLoads true" "$PLIST" 2>/dev/null || \
+            /usr/libexec/PlistBuddy -c "Add :NSAppTransportSecurity:NSAllowsArbitraryLoads bool true" "$PLIST"
+          /usr/libexec/PlistBuddy -c "Set :CFBundleDisplayName My Claude" "$PLIST"
+          /usr/libexec/PlistBuddy -c "Print :CFBundleIdentifier" "$PLIST"
+
+      - name: Archive (manual signing)
+        working-directory: apps/ios-shell
+        run: |
+          set -uo pipefail
+          BUILD_LOG="$RUNNER_TEMP/shell-archive.log"
+          set +e
+          xcodebuild \
+            -workspace ios/App/App.xcworkspace \
+            -scheme App \
+            -configuration Release \
+            -sdk iphoneos \
+            -derivedDataPath build \
+            -archivePath build/App.xcarchive \
+            DEVELOPMENT_TEAM=4YC6W65CQN \
+            CODE_SIGN_STYLE=Manual \
+            CODE_SIGN_IDENTITY="Apple Distribution: Mary Ludwig (4YC6W65CQN)" \
+            PROVISIONING_PROFILE_SPECIFIER="$PROFILE_UUID" \
+            archive 2>&1 | tee "$BUILD_LOG"
+          BUILD_STATUS=${PIPESTATUS[0]}
+          set -e
+          if [ "$BUILD_STATUS" -ne 0 ]; then
+            while IFS= read -r line; do
+              echo "::error::$line"
+            done < <(grep -E '(^|[[:space:]])error:|fatal error:' "$BUILD_LOG" | tail -n 40)
+          fi
+          exit "$BUILD_STATUS"
+
+      - name: Publish build errors
+        if: failure()
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          {
+            echo "commit ${GITHUB_SHA}"
+            for f in "$RUNNER_TEMP"/cap-add.log "$RUNNER_TEMP"/cap-sync.log; do
+              if [ -f "$f" ]; then echo "===== $f ====="; tail -n 80 "$f" || true; fi
+            done
+            LOG="${RUNNER_TEMP}/shell-archive.log"
+            if [ -f "$LOG" ]; then echo "===== xcodebuild (last 120 lines) ====="; tail -n 120 "$LOG" || true; fi
+          } > errors.txt
+          wc -l errors.txt
+          gh release delete ios-build-errors --yes --cleanup-tag >/dev/null 2>&1 || true
+          gh release create ios-build-errors errors.txt \
+            --title "iOS build errors" \
+            --notes "Diagnostics from the most recent failed iOS build"
+
+      - name: Export signed IPA
+        working-directory: apps/ios-shell
+        run: |
+          set -euo pipefail
+          cat > ExportOptions.plist <<PLIST
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0">
+          <dict>
+            <key>method</key>
+            <string>release-testing</string>
+            <key>signingStyle</key>
+            <string>manual</string>
+            <key>teamID</key>
+            <string>4YC6W65CQN</string>
+            <key>compileBitcode</key>
+            <false/>
+            <key>stripSwiftSymbols</key>
+            <true/>
+            <key>provisioningProfiles</key>
+            <dict>
+              <key>app.jade5197.gypsum9420</key>
+              <string>$PROFILE_UUID</string>
+            </dict>
+          </dict>
+          </plist>
+          PLIST
+          rm -rf out && mkdir -p out
+          xcodebuild -exportArchive \
+            -archivePath build/App.xcarchive \
+            -exportPath out \
+            -exportOptionsPlist ExportOptions.plist
+          ls -lh out/
+          IPA=$(find out -maxdepth 1 -name '*.ipa' | head -1)
+          test -n "$IPA"
+          echo "IPA_PATH=$PWD/$IPA" >> "$GITHUB_ENV"
+
+      - name: Verify signed IPA
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/verify"
+          unzip -oq "$IPA_PATH" -d "$RUNNER_TEMP/verify"
+          APP_DIR=$(find "$RUNNER_TEMP/verify/Payload" -maxdepth 1 -name '*.app' | head -1)
+          test -n "$APP_DIR"
+          BUNDLE_ID=$(/usr/libexec/PlistBuddy -c "Print :CFBundleIdentifier" "$APP_DIR/Info.plist")
+          echo "bundle id: $BUNDLE_ID"
+          test "$BUNDLE_ID" = "app.jade5197.gypsum9420"
+          test -d "$APP_DIR/_CodeSignature"
+          security cms -D -i "$APP_DIR/embedded.mobileprovision" | /usr/libexec/PlistBuddy -c "Print :UUID" /dev/stdin > "$RUNNER_TEMP/embedded-uuid"
+          echo "embedded profile: $(cat "$RUNNER_TEMP/embedded-uuid")"
+          test "$(cat "$RUNNER_TEMP/embedded-uuid")" = "$PROFILE_UUID"
+          codesign -dv "$APP_DIR" 2>&1 | grep -E 'Authority|TeamIdentifier' | head -4
+
+      - name: Publish signed IPA as a release asset
+        working-directory: apps/ios-shell
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          cp "$IPA_PATH" out/ClaudeRemote-signed.ipa
+          gh release delete ios-signed-latest --yes --cleanup-tag >/dev/null 2>&1 || true
+          gh release create ios-signed-latest out/ClaudeRemote-signed.ipa \
+            --title "iOS signed IPA (latest)" \
+            --notes "Signed Capacitor shell built from ${GITHUB_SHA} on $(date -u +%Y-%m-%dT%H:%M:%SZ). Loads the deployed web UI."
+
+      - name: Upload IPA artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ClaudeRemote-signed-ipa
+          path: ${{ env.IPA_PATH }}
+          if-no-files-found: error
+          retention-days: 14
