@@ -3,7 +3,11 @@ import UIKit
 
 struct ManualLoginView: View {
     let appState: AppState
+    /// The entry the person tapped decides which form is shown first; both
+    /// remain on the screen so neither path is hidden.
+    var prefersAccountForm: Bool = true
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.colorScheme) private var colorScheme
     @StateObject private var oauthLogin = OAuthLoginCoordinator()
     @State private var path: [ServerLoginRoute] = []
     @State private var isClosing = false
@@ -11,6 +15,14 @@ struct ManualLoginView: View {
     @State private var statusMessage: String?
     @State private var alertMessage: String?
     @State private var alertTitle = String(localized: "Sign In Failed")
+    @State private var accountServerText = ""
+    @State private var accountUsername = ""
+    @State private var accountPassword = ""
+    @State private var isAccountSigningIn = false
+    @State private var accountMessage: String?
+    @State private var lockRemaining = 0
+    @State private var showsQRCodeLogin = false
+    @AppStorage("agentsAnywhere.serverURL") private var lastServerURL = ""
 
     static let cloudServer = "https://web.agents-anywhere.com"
 
@@ -18,24 +30,15 @@ struct ManualLoginView: View {
 
     var body: some View {
         NavigationStack(path: $path) {
-            AuthScreen(title: String(localized: "Manual Login"), onCancel: close) {
-                VStack(spacing: 16) {
-                    AuthPrimaryButton(
-                        title: String(localized: "Connect to Anywhere Cloud"),
-                        systemImage: "cloud",
-                        isLoading: isSigningIn,
-                        disabled: isSigningIn,
-                    ) {
-                        startSignIn(server: Self.cloudServer)
+            AuthScreen(title: String(localized: "Sign In"), onCancel: close) {
+                VStack(spacing: 26) {
+                    if prefersAccountForm {
+                        accountSection
+                        browserCompatibilitySection
+                    } else {
+                        browserCompatibilitySection
+                        accountSection
                     }
-
-                    AuthGlassButton(String(localized: "Connect to your self-hosted instance"), systemImage: "server.rack") {
-                        statusMessage = nil
-                        path.append(.selfHosted)
-                    }
-                    .disabled(isSigningIn)
-
-                    loginStatus
                 }
                 .frame(maxWidth: 520)
                 .frame(maxWidth: .infinity)
@@ -77,7 +80,16 @@ struct ManualLoginView: View {
                 statusMessage = nil
             }
         }
+        .task(id: lockRemaining) {
+            guard lockRemaining > 0 else { return }
+            do { try await Task.sleep(for: .seconds(1)) } catch { return }
+            lockRemaining = max(0, lockRemaining - 1)
+        }
+        .onAppear(perform: initializeAccountForm)
         .onDisappear { cancelSignIn() }
+        .sheet(isPresented: $showsQRCodeLogin) {
+            QRCodeLoginView(appState: appState, onDashboardRequested: onDashboardRequested)
+        }
         .alert(alertTitle, isPresented: Binding(
             get: { alertMessage != nil },
             set: { if !$0 { alertMessage = nil } },
@@ -102,6 +114,166 @@ struct ManualLoginView: View {
                 .font(.subheadline)
         }
         if let statusMessage { Text(statusMessage).font(.footnote).foregroundStyle(.secondary) }
+    }
+
+    /// Username/password against `/web/auth/login`. The session is an
+    /// HttpOnly cookie; nothing is written to the Keychain on this path.
+    private var accountSection: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            Text(String(localized: "Account sign-in"))
+                .font(.headline)
+            Text(String(localized: "Use the username and password of your server account."))
+                .font(.footnote)
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+
+            UnderlinedTextField(
+                placeholder: "https://your-server.example.com",
+                text: $accountServerText,
+                keyboardType: .URL,
+                textContentType: .URL,
+                submitLabel: .next,
+            )
+            .disabled(isAccountSigningIn)
+
+            UnderlinedTextField(
+                placeholder: String(localized: "Username"),
+                text: $accountUsername,
+                textContentType: .username,
+                submitLabel: .next,
+            )
+            .disabled(isAccountSigningIn)
+
+            UnderlinedTextField(
+                placeholder: String(localized: "Password"),
+                text: $accountPassword,
+                textContentType: .password,
+                submitLabel: .go,
+                isSecure: true,
+                onSubmit: startAccountSignIn,
+            )
+            .disabled(isAccountSigningIn)
+
+            AuthPrimaryButton(
+                title: String(localized: "Sign In"),
+                systemImage: "person.crop.circle.badge.checkmark",
+                isLoading: isAccountSigningIn,
+                disabled: !canSubmitAccount,
+                action: startAccountSignIn,
+            )
+
+            if lockRemaining > 0 {
+                Label(String(localized: "Too many attempts. Try again in \(lockRemaining) s."), systemImage: "lock.fill")
+                    .font(.footnote)
+                    .foregroundStyle(AppTheme.danger(colorScheme))
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            if let accountMessage {
+                Text(accountMessage)
+                    .font(.footnote)
+                    .foregroundStyle(AppTheme.danger(colorScheme))
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+        }
+    }
+
+    /// OAuth and QR login remain available for compatibility; they are no
+    /// longer the primary entry but must keep working against existing servers.
+    private var browserCompatibilitySection: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            HStack(spacing: 8) {
+                Text(String(localized: "Browser sign-in"))
+                    .font(.headline)
+                Text(String(localized: "Compatible"))
+                    .font(.caption2.weight(.semibold))
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 2)
+                    .background(AppTheme.groupedFill(colorScheme), in: Capsule())
+            }
+            Text(String(localized: "OAuth and QR sign-in stay available for servers that have not enabled account sessions yet."))
+                .font(.footnote)
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+
+            AuthGlassButton(
+                String(localized: "Connect to Anywhere Cloud"),
+                systemImage: "cloud",
+            ) {
+                startSignIn(server: Self.cloudServer)
+            }
+            .disabled(isSigningIn)
+
+            AuthGlassButton(String(localized: "Connect to your self-hosted instance"), systemImage: "server.rack") {
+                statusMessage = nil
+                path.append(.selfHosted)
+            }
+            .disabled(isSigningIn)
+
+            AuthGlassButton(String(localized: "QR code sign-in"), systemImage: "qrcode.viewfinder") {
+                showsQRCodeLogin = true
+            }
+            .disabled(isSigningIn)
+
+            loginStatus
+        }
+    }
+
+    private var canSubmitAccount: Bool {
+        !isAccountSigningIn
+            && lockRemaining == 0
+            && !accountUsername.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            && !accountPassword.isEmpty
+            && !accountServerText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+
+    private func initializeAccountForm() {
+        guard accountServerText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
+        let saved = lastServerURL.trimmingCharacters(in: .whitespacesAndNewlines)
+        accountServerText = saved.isEmpty ? Self.cloudServer : saved
+    }
+
+    private func startAccountSignIn() {
+        guard canSubmitAccount else { return }
+        accountMessage = nil
+        lockRemaining = 0
+        let serverText = accountServerText
+        let username = accountUsername
+        let password = accountPassword
+        isAccountSigningIn = true
+        Task {
+            defer { isAccountSigningIn = false }
+            do {
+                let url = try URL.agentsServer(from: serverText)
+                _ = try await appState.signInWithAccount(
+                    serverURL: url,
+                    username: username,
+                    password: password,
+                )
+                if appState.me != nil {
+                    if !Task.isCancelled { path.append(.success) }
+                } else {
+                    accountMessage = appState.authError
+                        ?? String(localized: "The login could not be completed.")
+                }
+            } catch is CancellationError {
+            } catch let failure as AccountAuthError {
+                applyAccountFailure(failure)
+            } catch let failure as AccountSignInError {
+                accountMessage = failure.localizedDescription
+            } catch let failure as APIClientError {
+                accountMessage = failure.localizedDescription
+            } catch {
+                accountMessage = String(localized: "The server could not be reached. Check the address and your network.")
+            }
+        }
+    }
+
+    private func applyAccountFailure(_ failure: AccountAuthError) {
+        if failure.isLocked {
+            let seconds = max(1, Int((failure.retryAfter ?? 30).rounded(.up)))
+            lockRemaining = seconds
+        }
+        accountMessage = failure.message
     }
 
     private func startSignIn(server: String) {
@@ -224,22 +396,29 @@ private struct UnderlinedTextField: View {
     var keyboardType: UIKeyboardType = .default
     var textContentType: UITextContentType? = nil
     var submitLabel: SubmitLabel = .done
+    var isSecure = false
     var onSubmit: () -> Void = {}
 
     var body: some View {
-        TextField(placeholder, text: $text)
-            .textFieldStyle(.plain)
-            .textInputAutocapitalization(.never)
-            .keyboardType(keyboardType)
-            .autocorrectionDisabled()
-            .textContentType(textContentType)
-            .submitLabel(submitLabel)
-            .onSubmit(onSubmit)
-            .font(.title3)
-            .padding(.vertical, 11)
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .overlay(alignment: .bottom) {
-                Divider()
+        Group {
+            if isSecure {
+                SecureField(placeholder, text: $text)
+            } else {
+                TextField(placeholder, text: $text)
             }
+        }
+        .textFieldStyle(.plain)
+        .textInputAutocapitalization(.never)
+        .keyboardType(keyboardType)
+        .autocorrectionDisabled()
+        .textContentType(textContentType)
+        .submitLabel(submitLabel)
+        .onSubmit(onSubmit)
+        .font(.title3)
+        .padding(.vertical, 11)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .overlay(alignment: .bottom) {
+            Divider()
+        }
     }
 }

@@ -1,4 +1,5 @@
 import Foundation
+import OSLog
 
 nonisolated struct V2SessionCachePolicy {
     var maximumSessions = 8
@@ -11,6 +12,13 @@ nonisolated struct V2SessionCachePolicy {
 @MainActor
 final class V2SessionRepository {
     let scope: V2ClientScope
+    /// Failed diagnostic uploads are counted rather than discarded, so a
+    /// support session can tell "not sent" apart from "nothing to send".
+    private(set) var diagnosticsUploadFailureCount = 0
+    private let diagnosticsLogger = Logger(subsystem: "com.agentsanywhere.ios", category: "SessionDiagnostics")
+    /// Transient write failures tolerated before a scheduled flush stops
+    /// retrying. An oversized archive is never retried on the timer at all.
+    private static let maximumPersistenceFailures = 3
     private let detail: V2SessionDetailService
     private let interactions: V2RuntimeInteractionService
     private let localStore: V2LocalStore?
@@ -66,15 +74,25 @@ final class V2SessionRepository {
         return entry.projection?.data
     }
 
-    /// Leaves a scroll trace on the server for later inspection. Never throws:
-    /// a failed upload must not disturb the conversation.
+    /// Leaves a scroll trace on the server for later inspection. The caller is
+    /// responsible for opting in; release builds keep this off by default.
+    /// A failed upload never disturbs the conversation, but it is counted and
+    /// logged instead of being swallowed silently.
     func uploadDiagnostics(sessionId: V2SessionID, trace: String) async {
         let info = Bundle.main.infoDictionary
         let version = info?["CFBundleShortVersionString"] as? String ?? "?"
         let build = info?["CFBundleVersion"] as? String ?? "?"
-        let device = "\(ProcessInfo.processInfo.hostName) \(ProcessInfo.processInfo.operatingSystemVersionString)"
-        try? await detail.uploadDiagnostics(sessionId: sessionId, trace: trace,
-            appVersion: version, build: build, device: device)
+        // No host name: it identifies the person's device and is not needed
+        // to read a scroll trace. The OS version and build stay for context.
+        let device = ProcessInfo.processInfo.operatingSystemVersionString
+        do {
+            try await detail.uploadDiagnostics(sessionId: sessionId, trace: trace,
+                appVersion: version, build: build, device: device)
+        } catch {
+            diagnosticsUploadFailureCount += 1
+            diagnosticsLogger.error(
+                "Scroll trace upload failed for \(sessionId, privacy: .public): \(error.localizedDescription, privacy: .public)")
+        }
     }
 
     /// Returns cached durable content immediately. Observe to keep live facts fresh.
@@ -136,7 +154,12 @@ final class V2SessionRepository {
         let entry = entry(for: id)
         guard entry.projection == nil, !entry.hasReadLocal else { return }
         if entry.localReadTask == nil {
-            entry.localReadTask = Task { await localStore.restoreSession(id) }
+            entry.localReadTask = Task {
+                // Re-opening a session after a remove() makes it cacheable
+                // again; the store otherwise refuses every later save.
+                await localStore.allowSession(id)
+                return await localStore.restoreSession(id)
+            }
         }
         let saved = await entry.localReadTask?.value
         guard isCurrent(entry), entry.projection == nil, !entry.hasReadLocal else { return }
@@ -150,9 +173,18 @@ final class V2SessionRepository {
     /// Writes only sessions whose durable state changed since their last save.
     /// Passing a session ID flushes just that session, e.g. before a send.
     func flushCache(sessionID: V2SessionID? = nil) async {
-        if sessionID == nil { persistenceTask?.cancel(); persistenceTask = nil }
+        // Do not cancel persistenceTask here: the scheduled timer calls this
+        // method, and a flush triggered by a newer change may have replaced the
+        // handle already. The timer clears its own handle before flushing.
         guard let localStore else { return }
-        let dirty = entries.values.filter { $0.isDirty && (sessionID == nil || $0.id == sessionID) }
+        // Once an entry is halted — oversized payload or an exhausted retry
+        // budget — neither the timer nor an explicit flush tries again. That is
+        // the only way to guarantee a permanently full disk or a 64 MiB+ archive
+        // cannot re-encode itself on every send.
+        let dirty = entries.values.filter { entry in
+            guard entry.isDirty, !entry.persistenceHalted else { return false }
+            return sessionID == nil || entry.id == sessionID
+        }
             .sorted { $0.lastAccess < $1.lastAccess }
         for entry in dirty {
             guard let projection = entry.projection else { continue }
@@ -160,13 +192,37 @@ final class V2SessionRepository {
             // actor encodes; restore the flag if the write was refused or the
             // disk failed so a later flush retries it.
             entry.isDirty = false
-            let saved = await localStore.saveSession(V2SessionArchive(data: projection.data, model: entry.model))
-            if !saved, isCurrent(entry) {
-                entry.isDirty = true
-                // Without re-arming, a quiet session whose flush came from the
-                // scheduled task never persisted: nothing else scheduled a new
-                // one, so the cached state existed only in memory.
-                schedulePersistence()
+            let outcome = await localStore.saveSession(V2SessionArchive(data: projection.data, model: entry.model))
+            guard isCurrent(entry) else { continue }
+            switch outcome {
+            case .saved:
+                entry.persistenceFailures = 0
+                entry.persistenceHalted = false
+            case .tooLarge:
+                // Permanently refused for this content. Re-encoding the same
+                // archive on a timer only burns CPU and memory, so the entry
+                // stops persisting until it is evicted or re-created.
+                entry.persistenceHalted = true
+                entry.isDirty = false
+                TimelineTrace.shared.record("PERSIST.oversize", "id=\(entry.id)")
+            case .failed:
+                // Transient (disk full / store closed). Retry with the normal
+                // 2.5 s coalescing, but only a bounded number of times so a
+                // permanently unavailable disk cannot loop forever.
+                entry.persistenceFailures += 1
+                if entry.persistenceFailures < Self.maximumPersistenceFailures {
+                    entry.isDirty = true
+                    // Without re-arming, a quiet session whose flush came from
+                    // the scheduled task never persisted: nothing else
+                    // scheduled a new one, so the state lived only in memory.
+                    schedulePersistence()
+                } else {
+                    // Budget spent: stop re-arming the timer and leave the
+                    // in-memory state untouched rather than retrying forever.
+                    entry.isDirty = true
+                    entry.persistenceHalted = true
+                    TimelineTrace.shared.record("PERSIST.halt", "id=\(entry.id) attempts=\(entry.persistenceFailures)")
+                }
             }
         }
     }
@@ -175,9 +231,13 @@ final class V2SessionRepository {
     /// into one archive write per session instead of one per batch.
     private func schedulePersistence() {
         guard localStore != nil, persistenceTask == nil else { return }
-        persistenceTask = Task { [weak self] in
+        persistenceTask = Task { @MainActor [weak self] in
             do { try await Task.sleep(for: .milliseconds(2500)) } catch { return }
-            await self?.flushCache()
+            guard let self, !Task.isCancelled else { return }
+            // Release the window before writing: a change made while an async
+            // save is in flight must be able to arm the next coalescing timer.
+            self.persistenceTask = nil
+            await self.flushCache()
         }
     }
 
@@ -206,7 +266,10 @@ final class V2SessionRepository {
     /// session paints from memory. Capped at the newest active sessions, at most
     /// `concurrency` at a time, and superseded by the next prefetch or reset.
     func prefetchSessions(_ sessions: [V2SessionMeta], limit: Int = 10, concurrency: Int = 3) {
-        guard network.availability != .offline, !suspended else { return }
+        // Warming the cache is optional traffic: never spend a cellular or
+        // Low Data Mode connection on sessions the person has not opened.
+        guard network.availability != .offline, !network.isExpensive, !network.isConstrained,
+              !suspended else { return }
         // Never aim to warm more entries than the cache can hold. Loading in
         // ascending activity order makes the most recently active sessions the
         // newest entries, so the LRU eviction that fires as the cache fills
@@ -468,8 +531,11 @@ final class V2SessionRepository {
             // acting on it anyway invalidated catalogs and tore the socket down
             // and back up on every repeated push of the old value.
             let accepted = entry.projection?.data.session
-            let invalidates = accepted.map { $0.connectorStatus != .online }
-                ?? (session.connectorStatus != .online)
+            // Only an online → offline transition invalidates. A device that
+            // stays offline is repeated on every dashboard tick; invalidating
+            // on each tick discarded the catalogs and re-emitted forever.
+            let invalidates = previous?.connectorStatus == .online
+                && accepted?.connectorStatus != .online
             let bindingChanged = previous?.effectiveRuntimeId != accepted?.effectiveRuntimeId
             if changed || invalidates { invalidateCatalogs(entry) }
             if changed || invalidates { emit(entry) }
@@ -506,6 +572,12 @@ final class V2SessionRepository {
     func updateConnectivity(_ status: V2NetworkStatus) {
         let wasOffline = network.availability == .offline
         network = status
+        // A connection that just became metered must not keep warming sessions
+        // the person never opened, even when no session is cached yet.
+        if status.isExpensive || status.isConstrained {
+            prefetchTask?.cancel()
+            prefetchTask = nil
+        }
         for entry in entries.values {
             if status.availability == .offline {
                 stop(entry)
@@ -523,7 +595,10 @@ final class V2SessionRepository {
     }
 
     private func requireNetwork() throws {
-        if network.availability == .offline {
+        // Only a real path outage blocks a write. Dashboard staleness is not
+        // passed in here; a stale snapshot must still be allowed to attempt the
+        // write so the result can be confirmed or reported as uncertain.
+        guard V2WriteGate.permitsAttempt(isValid: true, dashboardIsFresh: false, network: network) else {
             throw V2ClientFailure(kind: .offline, message: String(localized: "You are offline. Cached content is still available."))
         }
     }
@@ -609,6 +684,13 @@ final class V2SessionRepository {
                             entry.connection = .connected
                             attempt = 0
                             TimelineTrace.shared.record("SESSION.connected", "attempt=\(attempt)")
+                            self.emit(entry, persist: false)
+                        } else if event.type == "session.reconnecting" {
+                            // The shared socket entered its retry backoff.
+                            // Surface it immediately; recovery from the cursor
+                            // still waits for the next subscribed signal.
+                            entry.projection?.markStale()
+                            entry.connection = .reconnecting
                             self.emit(entry, persist: false)
                         } else {
                             do {
@@ -940,6 +1022,11 @@ private final class Entry {
     var needsForegroundSync = false
     var hasReadLocal = false
     var isDirty = false
+    /// Consecutive transient write failures; reset on a successful save.
+    var persistenceFailures = 0
+    /// Set when the archive is permanently too large or the retry budget is
+    /// spent. Every flush skips the entry until it is evicted.
+    var persistenceHalted = false
     var emitScheduled = false
     var localReadTask: Task<V2SessionRestore?, Never>?
     var projection: V2SessionProjection?

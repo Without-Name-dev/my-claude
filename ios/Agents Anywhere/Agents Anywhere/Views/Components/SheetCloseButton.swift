@@ -5,7 +5,7 @@ struct SheetCloseButton: View {
 
     var body: some View {
         Button(role: .close, action: action) {
-            Label(String(localized: "Close"), appSymbol: "xmark")
+            Label(String(localized: "Close"), systemImage: "xmark")
         }
         .labelStyle(.iconOnly)
         .keyboardShortcut(.cancelAction)

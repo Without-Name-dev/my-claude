@@ -19,17 +19,17 @@
 	</array>
 	<key>NSAppTransportSecurity</key>
 	<dict>
-		<key>NSAllowsArbitraryLoads</key>
+		<!-- Self-hosted servers are entered by the user. There is no app-wide
+		     NSAllowsArbitraryLoads: public servers must use HTTPS. -->
+		<!-- Permit the local-network development path (a connector on the same
+		     Wi-Fi). This does not relax ATS for public hostnames. -->
+		<key>NSAllowsLocalNetworking</key>
 		<true/>
 		<key>NSExceptionDomains</key>
 		<dict>
-			<key>8.166.138.207</key>
-			<dict>
-				<key>NSExceptionAllowsInsecureHTTPLoads</key>
-				<true/>
-				<key>NSIncludesSubdomains</key>
-				<true/>
-			</dict>
+			<!-- Kept for local development connectors. Loopback and private/
+			     link-local address space only; no public server IP belongs
+			     here. -->
 			<key>10.0.0.0/8</key>
 			<dict>
 				<key>NSExceptionAllowsInsecureHTTPLoads</key>

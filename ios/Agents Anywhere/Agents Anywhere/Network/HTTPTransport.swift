@@ -108,9 +108,8 @@ nonisolated struct URLSessionHTTPTransport: HTTPTransport {
     func download(_ url: URL) async throws -> URL {
         guard let target = URL(string: url.relativeString, relativeTo: serverURL)?.absoluteURL,
               target.hasSameOrigin(as: serverURL) else { throw HTTPError.invalidResponse }
-        guard let token = try await tokenProvider.accessToken(), !token.isEmpty else { throw HTTPError.unauthorized }
         var request = URLRequest(url: target)
-        request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+        try await authorize(&request, requiresAuth: true)
         request.setValue("application/octet-stream", forHTTPHeaderField: "Accept")
         try Task.checkCancellation()
         let (file, response) = try await transferSession.download(for: request, delegate: DownloadRedirectPolicy(origin: serverURL))
@@ -146,12 +145,7 @@ nonisolated struct URLSessionHTTPTransport: HTTPTransport {
         urlRequest.httpMethod = HTTPMethod.post.rawValue
         urlRequest.setValue("application/json", forHTTPHeaderField: "Accept")
         urlRequest.setValue("multipart/form-data; boundary=\(boundary)", forHTTPHeaderField: "Content-Type")
-        if request.requiresAuth {
-            guard let token = try await tokenProvider.accessToken(), !token.isEmpty else {
-                throw HTTPError.unauthorized
-            }
-            urlRequest.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
-        }
+        try await authorize(&urlRequest, requiresAuth: request.requiresAuth)
         urlRequest.httpBody = multipartBody(files: request.files, boundary: boundary)
         return urlRequest
     }
@@ -199,17 +193,23 @@ nonisolated struct URLSessionHTTPTransport: HTTPTransport {
         var urlRequest = URLRequest(url: url)
         urlRequest.httpMethod = request.method.rawValue
         urlRequest.setValue("application/json", forHTTPHeaderField: "Accept")
-        if request.requiresAuth {
-            guard let token = try await tokenProvider.accessToken(), !token.isEmpty else {
-                throw HTTPError.unauthorized
-            }
-            urlRequest.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
-        }
+        try await authorize(&urlRequest, requiresAuth: request.requiresAuth)
         if let body = request.body {
             urlRequest.setValue("application/json", forHTTPHeaderField: "Content-Type")
             urlRequest.httpBody = try encoder.encode(body)
         }
         return urlRequest
+    }
+
+    /// OAuth sessions attach a Bearer token. Account sessions deliberately do
+    /// not: `URLSession` supplies the `rcs_session` cookie from the shared jar,
+    /// and a stale Authorization header would take precedence server-side.
+    private func authorize(_ urlRequest: inout URLRequest, requiresAuth: Bool) async throws {
+        guard requiresAuth, !tokenProvider.usesAccountCookie else { return }
+        guard let token = try await tokenProvider.accessToken(), !token.isEmpty else {
+            throw HTTPError.unauthorized
+        }
+        urlRequest.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
     }
 
     private func decodeServerErrorMessage(data: Data, statusCode: Int) -> String {

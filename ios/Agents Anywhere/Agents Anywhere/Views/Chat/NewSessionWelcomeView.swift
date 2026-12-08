@@ -41,7 +41,7 @@ struct NewSessionWelcomeView: View {
 
     private var welcomeText: some View {
         VStack(alignment: .leading, spacing: 12) {
-            AppSymbol("sparkles", size: 28).foregroundStyle(.primary)
+            AppSymbol(systemName: "sparkles", size: 28).foregroundStyle(.primary)
             Button(action: onChooseTarget) {
                 streamingText(title, underlined: title.startIndex..<title.endIndex,
                               revealedPhrases: titlePhraseCount, ledger: titleLedger)

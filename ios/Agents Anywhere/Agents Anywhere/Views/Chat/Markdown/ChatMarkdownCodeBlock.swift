@@ -8,6 +8,7 @@ struct ChatMarkdownCodeBlock<Code: View>: View {
     let code: String
     let language: String?
     @ViewBuilder let highlightedCode: () -> Code
+    @Environment(\.colorScheme) private var colorScheme
     @State private var copyCount = 0
     @State private var copied = false
 
@@ -57,9 +58,9 @@ struct ChatMarkdownCodeBlock<Code: View>: View {
             // the enclosing message body has selection enabled.
             .textual.textSelectionExcluded()
         }
-        .background(Color(uiColor: .secondarySystemBackground))
-        .clipShape(.rect(cornerRadius: 10))
-        .overlay(RoundedRectangle(cornerRadius: 10).stroke(.primary.opacity(0.07), lineWidth: 0.5).allowsHitTesting(false))
+        .background(AppTheme.surface2(colorScheme))
+        .clipShape(.rect(cornerRadius: AppRadius.sm))
+        .overlay(RoundedRectangle(cornerRadius: AppRadius.sm).stroke(AppTheme.border(colorScheme), lineWidth: 0.5).allowsHitTesting(false))
     }
 
     private func copyLabel(copied: Bool) -> some View {

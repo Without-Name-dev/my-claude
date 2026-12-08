@@ -130,11 +130,10 @@ struct NativeComposerEditor: UIViewRepresentable {
         let measured = uiView.sizeThatFits(CGSize(width: width, height: .greatestFiniteMagnitude)).height
         let minimum = ceil(uiView.font?.lineHeight ?? 24)
         let height = min(maximumHeight, max(minimum, ceil(measured)))
-        // Publish the measured height so the composer can animate line growth
-        // (no animation value covered it; the inset stepped in one frame).
-        if draft.measuredEditorHeight != height {
-            draft.measuredEditorHeight = height
-        }
+        // Publishing the measured height so the composer can animate line growth
+        // used to happen here. Writing @Observable state during layout re-entered
+        // layout; defer it until after this pass instead.
+        context.coordinator.scheduleMeasuredHeight(height)
         let shouldScroll = measured > maximumHeight + 1
         if uiView.isScrollEnabled != shouldScroll { uiView.isScrollEnabled = shouldScroll }
         return CGSize(width: width, height: height)
@@ -178,9 +177,41 @@ struct NativeComposerEditor: UIViewRepresentable {
         }
         deinit { observers.forEach(NotificationCenter.default.removeObserver) }
         func cancelPendingRefocus() { refocusOnActivation = false }
+
+        private var pendingMeasuredHeight: CGFloat?
+
+        /// Recompute the published editor height from the live text view.
+        /// Delegates run outside layout, so this write cannot re-enter it.
+        func publishMeasuredHeight(for textView: UITextView) {
+            let width = textView.bounds.width
+            guard width > 0 else { return }
+            let measured = textView.sizeThatFits(CGSize(width: width, height: .greatestFiniteMagnitude)).height
+            let minimum = ceil(textView.font?.lineHeight ?? 24)
+            applyMeasuredHeight(min(parent.maximumHeight, max(minimum, ceil(measured))))
+        }
+
+        /// Height measured during layout must be applied after the pass. The
+        /// equality guard prevents a write loop and a redundant hop.
+        func scheduleMeasuredHeight(_ height: CGFloat) {
+            guard parent.draft.measuredEditorHeight != height, pendingMeasuredHeight != height else { return }
+            pendingMeasuredHeight = height
+            DispatchQueue.main.async { [weak self] in
+                guard let self else { return }
+                self.pendingMeasuredHeight = nil
+                self.applyMeasuredHeight(height)
+            }
+        }
+
+        private func applyMeasuredHeight(_ height: CGFloat) {
+            if parent.draft.measuredEditorHeight != height {
+                parent.draft.measuredEditorHeight = height
+            }
+        }
+
         func textViewDidChange(_ textView: UITextView) {
             synchronize()
             textView.invalidateIntrinsicContentSize()
+            publishMeasuredHeight(for: textView)
         }
         func textViewDidChangeSelection(_ textView: UITextView) { synchronize() }
         func textViewDidBeginEditing(_ textView: UITextView) { synchronize() }

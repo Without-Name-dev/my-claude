@@ -53,7 +53,7 @@ struct ChatSidebarView: View {
                 if let setup = agentSetup {
                     ForEach(setup.requests) { request in
                         HStack {
-                            if request.ready { AppSymbol("checkmark.circle") }
+                            if request.ready { AppSymbol(systemName: "checkmark.circle.fill") }
                             else if request.error == nil { ProgressView().controlSize(.small) }
                             VStack(alignment: .leading) {
                                 Text(request.connector.name).font(.subheadline)
@@ -65,7 +65,12 @@ struct ChatSidebarView: View {
                                 if request.ready { Button(String(localized: "配置 Agent")) { setup.configure(request.id) } }
                                 if request.error != nil { Button(String(localized: "重试")) { setup.retry(request.id) } }
                                 Button(request.ready ? String(localized: "稍后配置") : String(localized: "停止等待")) { setup.finish(request.id) }
-                            } label: { AppSymbol("ellipsis").frame(width: 36, height: 36) }
+                            } label: {
+                                AppSymbol(systemName: "ellipsis")
+                                    .frame(width: 36, height: 36)
+                                    .padding(4)
+                                    .contentShape(Rectangle())
+                            }
                         }.padding(.horizontal, 10).padding(.vertical, 8)
                     }
                 }
@@ -73,7 +78,7 @@ struct ChatSidebarView: View {
                 if let repository, repository.network.availability == .offline {
                     // Pull-to-refresh returns early when offline; without this
                     // row the spinner ended and nothing on screen changed.
-                    Label(String(localized: "网络已断开，正在显示本地内容"), appSymbol: "wifi.slash")
+                    Label(String(localized: "网络已断开，正在显示本地内容"), systemImage: "wifi.slash")
                         .font(.footnote).foregroundStyle(.secondary)
                         .padding(.horizontal, 10).padding(.vertical, 6)
                 } else if let repository, let error = repository.error {
@@ -82,7 +87,7 @@ struct ChatSidebarView: View {
                     // next to the list, with an explicit retry.
                     Button { Task { await repository.refresh() } } label: {
                         HStack(alignment: .top, spacing: 8) {
-                            AppSymbol("exclamationmark.triangle", size: 13).foregroundStyle(.secondary)
+                            AppSymbol(systemName: "exclamationmark.triangle", size: 13).foregroundStyle(.secondary)
                             VStack(alignment: .leading, spacing: 2) {
                                 Text(String(localized: "同步失败")).font(.footnote.weight(.medium))
                                 Text(error).font(.caption).foregroundStyle(.secondary).lineLimit(2)
@@ -148,8 +153,6 @@ struct ChatSidebarView: View {
             }
             .padding(.leading, safeAreaInsets.leading + Self.contentInset)
             .padding(.trailing, safeAreaInsets.trailing + Self.contentInset)
-            .environment(\.chatSidebarRowBleed, EdgeInsets(top: 0, leading: safeAreaInsets.leading + Self.contentInset,
-                                                           bottom: 0, trailing: safeAreaInsets.trailing + Self.contentInset))
             .padding(.top, 10)
             .padding(.bottom, safeAreaInsets.bottom + 82)
         }
@@ -169,7 +172,11 @@ struct ChatSidebarView: View {
             }
         }
         .sheet(isPresented: $showsArchives) {
-            if let repository { ArchivedSessionsSheet(repository: repository, onOpen: onOpenSession, onRestore: onRestoreSession) }
+            if let repository {
+                // Searchable + paginated browser. The older sheet lives in
+                // ChatSidebarProjects.swift and loaded the whole archive at once.
+                ChatSidebarArchivedSessionsSheet(repository: repository, onOpen: onOpenSession, onRestore: onRestoreSession)
+            }
         }
         .sheet(isPresented: $isShowingPairing, onDismiss: {
             agentSetup?.pairingFormPresented = false
@@ -191,11 +198,6 @@ struct ChatSidebarView: View {
     }
 }
 
-extension EnvironmentValues {
-    /// Distance from a sidebar row to the sidebar edges; selection bars bleed through it.
-    @Entry var chatSidebarRowBleed = EdgeInsets()
-}
-
 struct ChatSidebarListMenu<Filters: View>: View {
     @Binding var showsSessionList: Bool
     let onShowArchives: () -> Void
@@ -211,7 +213,7 @@ struct ChatSidebarListMenu<Filters: View>: View {
             Divider()
             Button(String(localized: "归档会话"), systemImage: "archivebox", action: onShowArchives)
         } label: {
-            Label(String(localized: "列表选项"), appSymbol: "ellipsis")
+            Label(String(localized: "列表选项"), systemImage: "ellipsis")
         }
         .menuStyle(.button)
         .menuIndicator(.hidden)
@@ -358,7 +360,7 @@ private struct ChatSidebarDeviceRow: View {
         Button(action: onOpen) {
             HStack(spacing: 10) {
                 Circle()
-                    .fill(device.presence == .online ? .green : .secondary.opacity(0.45))
+                    .fill(device.presence == .online ? AppTheme.success(colorScheme) : .secondary.opacity(0.45))
                     .frame(width: 7, height: 7)
 
                 Text(device.name)
@@ -369,7 +371,8 @@ private struct ChatSidebarDeviceRow: View {
             .frame(maxWidth: .infinity, alignment: .leading)
             .padding(.horizontal, 10)
             .frame(minHeight: 42)
-            .background(isSelected ? AppTheme.sidebarSelectionFill(colorScheme) : .clear, in: RoundedRectangle(cornerRadius: 9))
+            .background(isSelected ? AppTheme.sidebarSelectionFill(colorScheme) : .clear,
+                        in: RoundedRectangle(cornerRadius: AppRadius.sm, style: .continuous))
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
@@ -387,8 +390,10 @@ private struct ChatSidebarDeviceRow: View {
 
 struct ChatSidebarSessionRow: View {
     @Environment(\.colorScheme) private var colorScheme
-    @Environment(\.chatSidebarRowBleed) private var bleed
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    /// At accessibility sizes a fixed trailing slot would squeeze the title to
+    /// a few characters. The status moves under the title instead.
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
 
     let session: ChatSidebarSession
     let isSelected: Bool
@@ -404,60 +409,44 @@ struct ChatSidebarSessionRow: View {
 
     @State private var isRenaming = false
     @State private var titleDraft = ""
+    @State private var confirmsCloseTerminal = false
+    /// Swipe-to-reveal state. Only a leading (rightward) swipe is used: while
+    /// the drawer is open a leftward swipe belongs to its close gesture.
+    @State private var swipeOffset: CGFloat = 0
+    @State private var suppressNextOpen = false
+
+    private static let swipeRevealWidth: CGFloat = 112
+    private static let swipeActionLimit: CGFloat = 128
+
+    private var stacksStatus: Bool { dynamicTypeSize.isAccessibilitySize }
+    private var canSwipe: Bool { !session.id.hasPrefix("local:") }
 
     var body: some View {
-        Button(action: onOpen) {
-            VStack(alignment: .leading, spacing: 2) {
-                HStack(spacing: 8) {
-                    SessionAgentIcon(runtime: session.runtime, runtimeType: session.runtimeType)
-                        .foregroundStyle(.primary)
-                    if session.live {
-                        Circle().fill(.green).frame(width: 7, height: 7)
-                            .accessibilityLabel(String(localized: "在线"))
-                    }
-                    Text(session.title ?? String(localized: "Untitled session"))
-                        .font(.body).foregroundStyle(.primary)
-                        .lineLimit(1).frame(maxWidth: .infinity, alignment: .leading)
-                    ChatSidebarSessionIndicator(indicator: session.presentation.indicator)
-                        // A reserved slot keeps the truncated title from
-                        // reflowing every time a badge appears or disappears.
-                        .frame(width: 60, alignment: .trailing)
-                        .animation(reduceMotion ? nil : .easeInOut(duration: 0.2),
-                                   value: session.presentation.indicator)
-                }
-                if let context {
-                    Text(verbatim: context).font(.footnote).foregroundStyle(.secondary).lineLimit(1)
-                }
+        ZStack(alignment: .leading) {
+            if canSwipe, swipeOffset >= Self.swipeRevealWidth - 0.5 {
+                swipeActions
             }
-            .frame(maxWidth: .infinity, alignment: .leading)
-            // Nested rows shift by at most half of the project's folder icon.
-            .padding(.leading, inset ? 19 : 10)
-            .padding(.trailing, 10)
-            .padding(.vertical, context == nil ? 0 : 8)
-            .frame(minHeight: 42)
-            // Selection is a full-width bar reaching both sidebar edges.
-            .background {
-                if isSelected {
-                    Rectangle().fill(AppTheme.sidebarSelectionFill(colorScheme))
-                        .padding(.leading, -bleed.leading).padding(.trailing, -bleed.trailing)
-                }
-            }
-            .overlay(alignment: .bottom) {
-                if showsDivider { Divider().padding(.horizontal, 10).offset(y: 2) }
-            }
-            .contentShape(Rectangle())
+            rowButton
+                .offset(x: swipeOffset)
+        }
+    }
+
+    private var rowButton: some View {
+        Button(action: openIfNotSwiping) {
+            rowContent
         }
         .buttonStyle(.plain)
+        .simultaneousGesture(swipeGesture)
         .contextMenu {
             Button(action: onOpen) {
-                Label(String(localized: "Open"), systemImage: "folder.fill")
+                Label(String(localized: "Open"), systemImage: "bubble.left")
             }
             Button(action: beginRename) {
                 Label(String(localized: "Rename"), systemImage: "pencil")
             }.disabled(session.id.hasPrefix("local:"))
             Button(action: onTogglePinned) {
                 if session.pinned {
-                    Label(String(localized: "Unpin"), systemImage: "pin")
+                    Label(String(localized: "Unpin"), systemImage: "pin.slash")
                 } else {
                     Label(String(localized: "Pin"), systemImage: "pin")
                 }
@@ -469,7 +458,8 @@ struct ChatSidebarSessionRow: View {
             Divider()
             // Long press is how a conversation is restarted from the phone:
             // close the terminal here, send the next message to reopen it.
-            Button(action: onCloseTerminal) {
+            // This ends a real process, so it asks first, like the session page.
+            Button { confirmsCloseTerminal = true } label: {
                 Label(String(localized: "Close terminal"), systemImage: "xmark.rectangle")
             }.disabled(session.id.hasPrefix("local:"))
             Button(action: onCopyId) {
@@ -481,6 +471,146 @@ struct ChatSidebarSessionRow: View {
             Button(String(localized: "Cancel"), role: .cancel) {}
             Button(String(localized: "Save"), action: submitRename)
                 .disabled(titleDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+        }
+        .confirmationDialog(String(localized: "关闭这个会话的终端？"),
+            isPresented: $confirmsCloseTerminal, titleVisibility: .visible) {
+            Button(String(localized: "关闭终端"), role: .destructive) { onCloseTerminal() }
+            Button(String(localized: "取消"), role: .cancel) {}
+        } message: {
+            Text(session.live
+                ? String(localized: "会中断这个会话正在运行的任务。对话记录会保留，下次发送消息会自动重新打开。")
+                : String(localized: "会结束电脑上这个会话的进程，对话记录保留；下次发送消息会自动重新打开。"))
+        }
+    }
+
+    private var rowContent: some View {
+        VStack(alignment: .leading, spacing: 2) {
+            HStack(spacing: 8) {
+                SessionAgentIcon(runtime: session.runtime, runtimeType: session.runtimeType)
+                    .foregroundStyle(.primary)
+                if session.live {
+                    Circle().fill(AppTheme.success(colorScheme)).frame(width: 7, height: 7)
+                        .accessibilityLabel(String(localized: "在线"))
+                }
+                Text(session.title ?? String(localized: "Untitled session"))
+                    .font(.body).foregroundStyle(.primary)
+                    .lineLimit(1).frame(maxWidth: .infinity, alignment: .leading)
+                if !stacksStatus {
+                    ChatSidebarSessionIndicator(indicator: session.presentation.indicator)
+                        // Size to the badge instead of reserving a fixed
+                        // 60 pt strip: the empty strip truncated long
+                        // titles on narrow sidebars.
+                        .fixedSize()
+                        .animation(reduceMotion ? nil : .easeInOut(duration: 0.2),
+                                   value: session.presentation.indicator)
+                }
+            }
+            if stacksStatus {
+                ChatSidebarSessionIndicator(indicator: session.presentation.indicator)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .animation(reduceMotion ? nil : .easeInOut(duration: 0.2),
+                               value: session.presentation.indicator)
+            }
+            if let context {
+                Text(verbatim: context).font(.footnote).foregroundStyle(.secondary).lineLimit(1)
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        // Nested rows shift by at most half of the project's folder icon.
+        .padding(.leading, inset ? 19 : 10)
+        .padding(.trailing, 10)
+        .padding(.vertical, context == nil ? 0 : 8)
+        .frame(minHeight: 42)
+        // Selection is an inset rounded row, matching the device row. The
+        // old full-bleed bar needed a negative-edge environment hack.
+        .background {
+            if isSelected {
+                RoundedRectangle(cornerRadius: AppRadius.sm, style: .continuous)
+                    .fill(AppTheme.sidebarSelectionFill(colorScheme))
+            }
+        }
+        .overlay(alignment: .bottom) {
+            if showsDivider { Divider().padding(.horizontal, 10).offset(y: 2) }
+        }
+        .contentShape(Rectangle())
+    }
+
+    private var swipeActions: some View {
+        HStack(spacing: 8) {
+            swipeActionButton(session.pinned ? "pin.slash" : "pin",
+                label: session.pinned ? String(localized: "Unpin") : String(localized: "Pin")) {
+                onTogglePinned()
+                closeSwipe()
+            }
+            swipeActionButton("archivebox",
+                label: session.archived ? String(localized: "Restore") : String(localized: "Archive")) {
+                onArchive()
+                closeSwipe()
+            }
+        }
+        .padding(.leading, 10)
+    }
+
+    private func swipeActionButton(_ symbol: String, label: String,
+                                   action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            AppSymbol(systemName: symbol, size: 15)
+                .foregroundStyle(.primary)
+                .frame(width: 44, height: 44)
+                .background(.regularMaterial, in: .circle)
+                .contentShape(Circle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel(label)
+    }
+
+    private var swipeGesture: some Gesture {
+        DragGesture(minimumDistance: 18)
+            .onChanged { value in
+                guard canSwipe else { return }
+                let dx = value.translation.width
+                let dy = value.translation.height
+                // Rightward only: leftward belongs to the drawer's close
+                // gesture, and vertical belongs to the scroll view.
+                guard dx > 0, abs(dx) > abs(dy) * 1.2 else { return }
+                swipeOffset = min(dx, Self.swipeActionLimit)
+            }
+            .onEnded { value in
+                guard canSwipe else { return }
+                let dx = value.translation.width
+                let horizontal = dx > 0 && abs(dx) > abs(value.translation.height) * 1.2
+                let revealed = horizontal && dx >= Self.swipeRevealWidth * 0.55
+                if dx > 12 { suppressOpenOnce() }
+                withAnimation(reduceMotion ? nil : .snappy(duration: 0.22)) {
+                    swipeOffset = revealed ? Self.swipeRevealWidth : 0
+                }
+            }
+    }
+
+    private func openIfNotSwiping() {
+        if suppressNextOpen {
+            suppressNextOpen = false
+            return
+        }
+        // A revealed row is first closed, matching native swipe rows.
+        if swipeOffset > 0 {
+            closeSwipe()
+            return
+        }
+        onOpen()
+    }
+
+    private func closeSwipe() {
+        withAnimation(reduceMotion ? nil : .snappy(duration: 0.22)) { swipeOffset = 0 }
+    }
+
+    /// A drag that ends over the row can still deliver the button's tap;
+    /// ignore exactly that one tap.
+    private func suppressOpenOnce() {
+        suppressNextOpen = true
+        Task { @MainActor in
+            try? await Task.sleep(for: .milliseconds(350))
+            suppressNextOpen = false
         }
     }
 
@@ -498,18 +628,20 @@ struct ChatSidebarSessionRow: View {
 
 struct ChatSidebarSessionIndicator: View {
     let indicator: SessionSidebarPresentation.Indicator
+    @Environment(\.colorScheme) private var colorScheme
+
     var body: some View {
         switch indicator {
         case .waitingApproval:
-            Text(String(localized: "等待批准")).font(.system(size: 11, weight: .medium))
-                .foregroundStyle(.mint).padding(.horizontal, 8).padding(.vertical, 3)
-                .background(.mint.opacity(0.16), in: .capsule)
+            Text(String(localized: "等待批准")).font(AppTypography.meta)
+                .foregroundStyle(AppTheme.warning(colorScheme)).padding(.horizontal, 8).padding(.vertical, 3)
+                .background(AppTheme.warning(colorScheme).opacity(0.16), in: .capsule)
                 .fixedSize().accessibilityLabel(String(localized: "等待批准"))
         case .running:
             ProgressView().controlSize(.mini).tint(.primary)
                 .frame(width: 14, height: 14).accessibilityLabel(String(localized: "运行中"))
         case .unread:
-            Circle().fill(.green).frame(width: 8, height: 8).accessibilityLabel(String(localized: "未读"))
+            Circle().fill(AppTheme.success(colorScheme)).frame(width: 8, height: 8).accessibilityLabel(String(localized: "未读"))
         case .none:
             EmptyView()
         }
@@ -588,5 +720,112 @@ private struct ChatSidebarAvatar: View {
             source: account.avatarSource,
             size: 38
         )
+    }
+}
+
+/// Archive browser with a search field and incremental paging. The sidebar can
+/// hold years of archived sessions; rendering all of them at once made opening
+/// this sheet slow and the last row land under the home indicator.
+private struct ChatSidebarArchivedSessionsSheet: View {
+    let repository: V2DashboardRepository
+    let onOpen: (String) -> Void
+    let onRestore: (String) async -> Bool
+    @Environment(\.dismiss) private var dismiss
+    @State private var query = ""
+    @State private var visibleCount = 30
+    @State private var busy: Set<String> = []
+    @State private var restoreError = false
+
+    private static let pageSize = 30
+
+    private var archived: [V2SessionMeta] {
+        let all = ProjectSidebarPresentation.sessions(repository.sessions, projectID: nil, filter: .archived)
+        let needle = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !needle.isEmpty else { return all }
+        return all.filter { session in
+            let project = repository.projects.first { $0.id == session.projectId }?.name ?? ""
+            return (session.title ?? "").localizedStandardContains(needle)
+                || project.localizedStandardContains(needle)
+                || (session.cwd ?? "").localizedStandardContains(needle)
+        }
+    }
+
+    private var visible: [V2SessionMeta] { Array(archived.prefix(visibleCount)) }
+
+    var body: some View {
+        NavigationStack {
+            List {
+                ForEach(visible) { session in
+                    row(session)
+                }
+                if visibleCount < archived.count {
+                    Button(String(localized: "加载更多归档会话")) {
+                        visibleCount = min(archived.count, visibleCount + Self.pageSize)
+                    }
+                    .frame(maxWidth: .infinity, minHeight: 44)
+                    .contentShape(Rectangle())
+                }
+            }
+            .searchable(text: $query, prompt: String(localized: "搜索归档会话"))
+            .onChange(of: query) { _, _ in visibleCount = Self.pageSize }
+            .overlay {
+                if archived.isEmpty {
+                    ContentUnavailableView(
+                        query.isEmpty ? String(localized: "没有归档会话") : String(localized: "未找到匹配的会话"),
+                        systemImage: "archivebox",
+                        description: Text(query.isEmpty
+                            ? String(localized: "归档的会话会显示在这里。")
+                            : String(localized: "换个关键词再试一次。"))
+                    )
+                }
+            }
+            // Offline or stale, the restore buttons die silently. Show this as a
+            // reserved banner above the list instead of drawing it over rows.
+            .safeAreaInset(edge: .top, spacing: 0) {
+                if !archived.isEmpty && !repository.canWrite {
+                    Label(String(localized: "网络已断开或数据过期，下拉刷新后可恢复会话。"), systemImage: "wifi.slash")
+                        .font(.footnote).foregroundStyle(.secondary)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding(.horizontal, 16).padding(.vertical, 10)
+                        .background(.regularMaterial)
+                }
+            }
+            .navigationTitle(String(localized: "归档会话")).navigationBarTitleDisplayMode(.inline)
+            .toolbar { SheetCloseToolbar { dismiss() } }
+            .refreshable { await repository.refresh() }
+        }
+        .appSheetPresentation(.compact)
+        .alert(String(localized: "无法恢复会话，请稍后重试。"), isPresented: $restoreError) {
+            Button(String(localized: "好"), role: .cancel) {}
+        }
+    }
+
+    private func row(_ session: V2SessionMeta) -> some View {
+        HStack {
+            Button { dismiss(); onOpen(session.id) } label: {
+                VStack(alignment: .leading, spacing: 5) {
+                    Text(session.title ?? String(localized: "未命名会话"))
+                        .foregroundStyle(.primary).lineLimit(2)
+                    Text(repository.projects.first { $0.id == session.projectId }?.name ?? session.cwd ?? "")
+                        .font(.caption).foregroundStyle(.secondary).lineLimit(1)
+                }
+            }.buttonStyle(.plain)
+            Spacer()
+            Button {
+                busy.insert(session.id)
+                Task {
+                    let restored = await onRestore(session.id)
+                    busy.remove(session.id)
+                    restoreError = !restored
+                }
+            } label: {
+                if busy.contains(session.id) { ProgressView() }
+                else { AppSymbol("tray.and.arrow.up").frame(width: 44, height: 44) }
+            }
+            .buttonStyle(.borderless)
+            .contentShape(Rectangle())
+            .disabled(busy.contains(session.id) || !repository.canWrite)
+            .accessibilityLabel(String(localized: "恢复会话"))
+        }
     }
 }

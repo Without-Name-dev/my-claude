@@ -13,6 +13,7 @@ struct SessionTimelineRow: View, Equatable {
     /// content change when a parent rebuild supplies a new view value.
     private let contentRevision: Int
     @ScaledMetric(relativeTo: .body) private var lineHeight: CGFloat = 22
+    @State private var confirmsDeliveryIssue = false
 
     init(row: ChatTimelineRowModel, chat: SessionChatModel, onAttachment: @escaping (V2AttachmentContent) -> Void,
          cwd: String? = nil, disclosures: TimelineDisclosureState, onFile: @escaping (String) -> Void) {
@@ -34,8 +35,14 @@ struct SessionTimelineRow: View, Equatable {
             case let .message(message):
                 let files = chat.session.attachmentPreviews.resolve(message.attachments, clientID: row.value.source["clientMessageId"]?.stringValue)
                 if row.value.role == .user {
+                    // A server-recorded failed/cancelled user message used to
+                    // show a dead label with no way to recover it. Route the
+                    // same state through the delivery-issue affordance the
+                    // optimistic bubble already uses.
+                    let hasIssue = row.value.status == .failed || row.value.status == .cancelled
                     UserMessageBubble(text: row.text, attachments: files, onAttachment: onAttachment,
-                        loadThumbnail: chat.thumbnail, dispatchStatus: row.value.status)
+                        loadThumbnail: chat.thumbnail, dispatchStatus: row.value.status,
+                        onDeliveryIssue: hasIssue ? { confirmsDeliveryIssue = true } : nil)
                 } else {
                     VStack(alignment: .leading, spacing: 14) {
                         markdown
@@ -46,9 +53,9 @@ struct SessionTimelineRow: View, Equatable {
                         // extra placeholder row would disappear on the first token.
                         if !row.value.isStreamingText {
                             if row.value.status == .interrupted || row.value.status == .cancelled {
-                                Text(String(localized: "已停止生成")).font(.caption).foregroundStyle(.secondary)
+                                Text(String(localized: "已停止生成")).font(.caption2).foregroundStyle(.secondary)
                             }
-                            if row.value.status == .failed { Text(String(localized: "生成未完成")).font(.caption).foregroundStyle(.secondary) }
+                            if row.value.status == .failed { Text(String(localized: "生成未完成")).font(.caption2).foregroundStyle(.secondary) }
                         }
                     }
                 }
@@ -58,8 +65,38 @@ struct SessionTimelineRow: View, Equatable {
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
+        .confirmationDialog(String(localized: "这条消息发送失败"),
+            isPresented: $confirmsDeliveryIssue, titleVisibility: .visible) {
+            if !row.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                Button(String(localized: "重试发送")) { retryFailedMessage() }
+                Button(String(localized: "复制文字")) { CopyAction.copy(row.text) }
+            }
+            Button(String(localized: "返回编辑")) { editFailedMessage() }
+            Button(String(localized: "取消"), role: .cancel) {}
+        } message: {
+            Text(String(localized: "可以重试发送、把内容放回输入框编辑，或复制这条消息。"))
+        }
         // Long presses belong to the text selection interaction inside the row.
         // A row-wide context menu would intercept them and highlight the item.
+    }
+
+    /// Explicit retry for a message the server recorded as failed/cancelled.
+    /// This is never automatic: the write may already have been seen.
+    private func retryFailedMessage() {
+        let text = row.text
+        guard !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
+        Task { await chat.send(text) }
+    }
+
+    /// Puts the failed text back into the composer without overwriting a draft.
+    private func editFailedMessage() {
+        guard chat.session.composer.text.isEmpty, chat.session.composer.attachments.isEmpty else {
+            chat.error = String(localized: "输入框里已有内容。请先发送或清空，再把这条消息放回输入框。")
+            return
+        }
+        chat.session.draft = row.text
+        chat.session.composer.isFocused = true
+        chat.repository.draftDidChange(sessionID: chat.session.id)
     }
 
     private var markdown: some View {
@@ -87,35 +124,63 @@ struct UserMessageBubble: View {
                     ChatMessageAttachments(files: attachments, onOpen: onAttachment, loadThumbnail: loadThumbnail)
                 }
                 if !text.isEmpty {
-                    ChatSelectableText(text: text).font(.body)
+                    ChatSelectableText(text: text).font(AppTypography.bodyText)
                         .padding(.horizontal, 17).padding(.vertical, 12)
-                        .background(colorScheme == .dark ? Color(white: 0.13) : Color(white: 0.94), in: .rect(cornerRadius: 24))
+                        // Bubble fill comes from the surface scale, not a raw white value.
+                        .background(AppTheme.surface2(colorScheme),
+                                    in: .rect(cornerRadius: AppRadius.md, style: .continuous))
                 }
                 if let pendingLabel {
                     Text(pendingLabel).font(.caption2).foregroundStyle(.secondary)
+                        .multilineTextAlignment(.trailing)
                 }
+                // State sits below the bubble instead of inside a fixed 44 pt
+                // gutter, which clipped at accessibility text sizes.
+                deliveryState
             }
             .overlay(alignment: .bottomLeading) {
-                // Delivery state occupies the existing leading gutter, so the
-                // echo never changes text wrapping or attachment width.
                 if isPending {
                     ProgressView().progressViewStyle(.circular).controlSize(.small)
                         .frame(width: 18, height: 44).offset(x: -26).accessibilityLabel(String(localized: "正在发送消息"))
-                } else if dispatchStatus == .pending || dispatchStatus == .running {
-                    Text(dispatchStatus == .pending ? String(localized: "排队中") : String(localized: "处理中"))
-                        .font(.caption2).foregroundStyle(.secondary).lineLimit(1).fixedSize()
-                        .frame(width: 44, height: 44, alignment: .trailing).offset(x: -48)
-                        .accessibilityLabel(dispatchStatus == .pending ? String(localized: "消息等待处理") : String(localized: "消息正在处理"))
-                } else if dispatchStatus == .failed || dispatchStatus == .cancelled {
-                    Text(dispatchStatus == .failed ? String(localized: "发送失败") : String(localized: "已取消"))
-                        .font(.caption2).foregroundStyle(.red).lineLimit(1).fixedSize()
-                        .frame(width: 44, height: 44, alignment: .trailing).offset(x: -48)
-                } else if let onDeliveryIssue {
-                    Button(action: onDeliveryIssue) {
-                        AppSymbol("exclamationmark.circle").foregroundStyle(.red).frame(width: 24, height: 44)
-                    }.buttonStyle(.plain).offset(x: -30).accessibilityLabel(String(localized: "查看发送问题"))
                 }
             }
+        }
+    }
+
+    @ViewBuilder private var deliveryState: some View {
+        if dispatchStatus == .pending || dispatchStatus == .running {
+            Text(dispatchStatus == .pending ? String(localized: "排队中") : String(localized: "处理中"))
+                .font(.caption2).foregroundStyle(.secondary)
+                .multilineTextAlignment(.trailing)
+                .accessibilityLabel(dispatchStatus == .pending ? String(localized: "消息等待处理") : String(localized: "消息正在处理"))
+        } else if dispatchStatus == .failed || dispatchStatus == .cancelled {
+            if let onDeliveryIssue {
+                Button(action: onDeliveryIssue) {
+                    HStack(spacing: 4) {
+                        AppSymbol(systemName: "exclamationmark.circle", size: 12)
+                        Text(dispatchStatus == .failed ? String(localized: "发送失败") : String(localized: "已取消"))
+                            .font(.caption2)
+                    }
+                    .foregroundStyle(AppTheme.danger(colorScheme))
+                    .multilineTextAlignment(.trailing)
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel(String(localized: "查看发送问题"))
+                .accessibilityHint(String(localized: "可以重试、返回编辑或复制"))
+            } else {
+                Text(dispatchStatus == .failed ? String(localized: "发送失败") : String(localized: "已取消"))
+                    .font(.caption2).foregroundStyle(AppTheme.danger(colorScheme))
+                    .multilineTextAlignment(.trailing)
+            }
+        } else if let onDeliveryIssue {
+            Button(action: onDeliveryIssue) {
+                HStack(spacing: 4) {
+                    AppSymbol(systemName: "exclamationmark.circle", size: 12)
+                    Text(String(localized: "查看发送问题")).font(.caption2)
+                }
+                .foregroundStyle(AppTheme.danger(colorScheme))
+            }
+            .buttonStyle(.plain)
         }
     }
 }
@@ -125,15 +190,39 @@ struct PendingMessageRow: View {
     let chat: SessionChatModel
     let onAttachment: (V2AttachmentContent) -> Void
     let onDismiss: () -> Void
+    let onCancelSend: () -> Void
     @State private var confirmsDismiss = false
+
+    /// The staged bubble exists before the first byte leaves; that phase gets
+    /// its own progress row with an explicit way out.
+    private var uploadInProgress: Bool {
+        pending.delivery == .sending && pending.attachments.contains { $0.uploaded == nil }
+    }
+
     var body: some View {
-        UserMessageBubble(text: pending.content,
-            attachments: chat.session.attachmentPreviews.resolve(pending.attachments.map(\.content), clientID: pending.id),
-            onAttachment: onAttachment, loadThumbnail: chat.thumbnail,
-            isPending: pending.delivery == .sending,
-            pendingLabel: pendingLabel,
-            dispatchStatus: pending.delivery == .accepted ? .pending : nil,
-            onDeliveryIssue: deliveryIssue == nil ? nil : { confirmsDismiss = true })
+        VStack(alignment: .trailing, spacing: 6) {
+            UserMessageBubble(text: pending.content,
+                attachments: chat.session.attachmentPreviews.resolve(pending.attachments.map(\.content), clientID: pending.id),
+                onAttachment: onAttachment, loadThumbnail: chat.thumbnail,
+                isPending: pending.delivery == .sending && !uploadInProgress,
+                pendingLabel: uploadInProgress ? nil : pendingLabel,
+                dispatchStatus: pending.delivery == .accepted ? .pending : nil,
+                onDeliveryIssue: deliveryIssue == nil ? nil : { confirmsDismiss = true })
+            if uploadInProgress, let pendingLabel {
+                HStack(spacing: 8) {
+                    // The upload API exposes no byte callback, so the bar stays
+                    // indeterminate; the attachment count is in the label.
+                    ProgressView().progressViewStyle(.linear)
+                        .frame(width: 64)
+                    Text(pendingLabel).font(.caption2).foregroundStyle(.secondary)
+                    Button(String(localized: "取消发送"), action: onCancelSend)
+                        .font(.caption2.weight(.semibold))
+                        .buttonStyle(.borderless)
+                        .accessibilityLabel(String(localized: "取消发送"))
+                }
+                .frame(maxWidth: .infinity, alignment: .trailing)
+            }
+        }
         .confirmationDialog(deliveryIssue ?? "", isPresented: $confirmsDismiss, titleVisibility: .visible) {
             Button(String(localized: "返回编辑")) {
                 if chat.session.isLocalCreation { chat.onEditCreation?(pending) }

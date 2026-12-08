@@ -69,7 +69,7 @@ struct AddDeviceAgentSheet: View {
                 }
                 AppGlassButton(String(localized: "dashboard.device.configure"), disabled: !model.connected || model.busyID != nil) { configure(type) }
             }
-        }.padding(16).background(.quaternary.opacity(0.45), in: .rect(cornerRadius: 18))
+        }.padding(16).background(.quaternary.opacity(0.45), in: .rect(cornerRadius: AppRadius.md))
     }
 
     private func configure(_ type: V2RuntimeType) {

@@ -59,7 +59,7 @@ struct AccountSettingsSheet: View {
                             .labelStyle(.titleAndIcon)
                     }.tint(.green)
                     Toggle(isOn: $compactSessionList) {
-                        Label(String(localized: "Single-line sessions"), appSymbol: "sidebar.left")
+                        Label(String(localized: "Single-line sessions"), systemImage: "sidebar.left")
                             .labelStyle(.titleAndIcon)
                     }
                     .tint(.green)
@@ -107,8 +107,13 @@ struct AccountSettingsSheet: View {
             .alert(String(localized: "Could not sign out"), isPresented: Binding(get: { signOutError != nil }, set: { if !$0 { signOutError = nil } })) {
                 Button(String(localized: "OK"), role: .cancel) { signOutError = nil }
             } message: { Text(signOutError ?? "") }
+            // Inside the NavigationStack so the toast sits below the bar
+            // instead of covering it.
+            .overlay(alignment: .top) {
+                ChatErrorToasts(store: toasts, isRetrying: false, onRetry: { _ in })
+                    .padding(.top, 8)
+            }
         }
-        .overlay(alignment: .top) { ChatErrorToasts(store: toasts, isRetrying: false, onRetry: { _ in }) }
         .onChange(of: appState.accountError) { _, error in
             guard let error else { return }
             toasts.update(source: "account", failure: .init(kind: .rejected, message: error))
@@ -141,7 +146,15 @@ struct AccountSettingsSheet: View {
     }
 
     private func signOut() {
-        do { try appState.signOutAndDeleteCredentials(); dismiss() }
-        catch { signOutError = error.localizedDescription }
+        Task {
+            // Account sessions revoke server-side first; the local teardown
+            // always runs even when the server is unreachable.
+            await appState.signOutAndLogout()
+            if appState.route == .signedOut {
+                dismiss()
+            } else {
+                signOutError = appState.authError ?? String(localized: "Could not sign out")
+            }
+        }
     }
 }

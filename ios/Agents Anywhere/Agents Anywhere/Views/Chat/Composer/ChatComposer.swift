@@ -35,6 +35,10 @@ struct ChatComposer: View {
     /// enabled so the tap can say why nothing happened instead of looking dead.
     @State private var composingHint = false
     @State private var composingHintRevision = 0
+    /// Measured width of the composer's content row. Narrow split views and
+    /// large Dynamic Type used to push the fixed action slots into each other;
+    /// the row now folds secondary actions into one menu before that happens.
+    @State private var availableWidth: CGFloat = 0
 
     private var hasSendableContent: Bool { draft.hasSendableContent }
     private var showsStopAction: Bool { !hasSendableContent && isStreaming }
@@ -42,6 +46,13 @@ struct ChatComposer: View {
         if hasSendableContent { return canSend && !isBusy }
         if isStreaming { return canStop && !isBusy }
         return false
+    }
+    /// Send and stop always keep their own slots. Attach and commands move into
+    /// the "more" menu once the full row would leave the editor too narrow.
+    private var usesCompactActions: Bool {
+        guard availableWidth > 0 else { return false }
+        let extra = (isStreaming && hasSendableContent ? 1 : 0) + (showsCommands ? 1 : 0)
+        return !ComposerLayout.fitsSingleActionRow(width: availableWidth, controls: controls, extraActions: extra)
     }
 
     var body: some View {
@@ -63,14 +74,34 @@ struct ChatComposer: View {
                 }
                 if !draft.attachments.isEmpty || isImporting { attachmentTray }
                 ComposerLayout(expanded: draft.isExpanded, maximumEditorHeight: maximumEditorHeight, controls: controls) {
-                    Button(action: onOptions) {
-                        AppSymbol("plus", size: 24)
-                            .frame(width: controls.touchTarget, height: controls.touchTarget)
-                            .contentShape(Circle())
+                    if usesCompactActions {
+                        Menu {
+                            Button { onOptions() } label: {
+                                Label(String(localized: "附件与对话选项"), systemImage: "plus")
+                            }
+                            if showsCommands {
+                                Button { onCommands() } label: {
+                                    Label(String(localized: "指令"), systemImage: "command")
+                                }
+                            }
+                        } label: {
+                            AppSymbol(systemName: "ellipsis", size: 22)
+                                .frame(width: controls.touchTarget, height: controls.touchTarget)
+                                .contentShape(Circle())
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel(String(localized: "更多操作"))
+                        .accessibilityIdentifier("chat.composer.more")
+                    } else {
+                        Button(action: onOptions) {
+                            AppSymbol("plus", size: 24)
+                                .frame(width: controls.touchTarget, height: controls.touchTarget)
+                                .contentShape(Circle())
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel(String(localized: "附件与对话选项"))
+                        .accessibilityIdentifier("chat.composer.options")
                     }
-                    .buttonStyle(.plain)
-                    .accessibilityLabel(String(localized: "附件与对话选项"))
-                    .accessibilityIdentifier("chat.composer.options")
 
                     ZStack(alignment: .topLeading) {
                         if draft.text.isEmpty {
@@ -93,7 +124,7 @@ struct ChatComposer: View {
                             AppSymbol("arrow.up", size: 18)
                                 .opacity(showsStopAction ? 0 : 1)
                                 .scaleEffect(showsStopAction ? 0.7 : 1)
-                            AppSymbol("stop.fill", size: 13)
+                            AppSymbol(systemName: "stop.fill", size: 13)
                                 .opacity(showsStopAction ? 1 : 0)
                                 .scaleEffect(showsStopAction ? 1 : 0.7)
                         }
@@ -126,7 +157,7 @@ struct ChatComposer: View {
                     // expected Send and interrupted the agent instead.
                     if isStreaming && hasSendableContent {
                         Button { stopFeedback &+= 1; onStop() } label: {
-                            AppSymbol("stop.fill", size: 13)
+                            AppSymbol(systemName: "stop.fill", size: 13)
                                 .foregroundStyle(Color.red)
                                 .frame(width: controls.sendDiameter, height: controls.sendDiameter)
                                 .background(Color.red.opacity(canStop && !isBusy ? 0.12 : 0.06), in: Circle())
@@ -139,7 +170,7 @@ struct ChatComposer: View {
                         .accessibilityIdentifier("chat.composer.stop.secondary")
                     }
 
-                    if showsCommands {
+                    if showsCommands && !usesCompactActions {
                         Button(action: onCommands) {
                             AppSymbol("command", size: 18)
                                 .foregroundStyle(commandsActive ? AnyShapeStyle(.tint) : AnyShapeStyle(.secondary))
@@ -152,6 +183,14 @@ struct ChatComposer: View {
                         .accessibilityIdentifier("chat.composer.commands")
                     }
                 }
+            }
+            .background {
+                GeometryReader { proxy in
+                    Color.clear.preference(key: ComposerWidthPreference.self, value: proxy.size.width)
+                }
+            }
+            .onPreferenceChange(ComposerWidthPreference.self) { width in
+                if abs(width - availableWidth) > 0.5 { availableWidth = width }
             }
             .glassEffect(.regular.interactive(), in: .rect(cornerRadius: draft.isExpanded ? controls.expandedCornerRadius : controls.collapsedCornerRadius))
             .glassEffectID("composer", in: glass)
@@ -200,8 +239,18 @@ struct ChatComposer: View {
                     HStack(spacing: 6) {
                         ProgressView().controlSize(.small)
                         Text(String(localized: "正在导入…")).font(.caption).foregroundStyle(.secondary)
+                        // Sending waits for the batch; this is the explicit way
+                        // out when a document provider stalls.
+                        Button { draft.cancelImports() } label: {
+                            AppSymbol(systemName: "xmark", size: 11)
+                                .frame(width: 44, height: 44)
+                                .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel(String(localized: "取消导入"))
                     }
-                    .padding(.horizontal, 10)
+                    .padding(.leading, 10)
+                    .padding(.trailing, 2)
                     .frame(height: 56)
                     .transition(.opacity)
                 }
@@ -210,5 +259,15 @@ struct ChatComposer: View {
         .scrollIndicators(.hidden)
         .padding(.horizontal, 12)
         .padding(.top, 12)
+    }
+}
+
+/// Reports the composer's content width so the action row can fold before the
+/// fixed slots overlap. A preference, not an observed geometry read, keeps the
+/// composer from depending on its own layout pass.
+private struct ComposerWidthPreference: PreferenceKey {
+    static var defaultValue: CGFloat = 0
+    static func reduce(value: inout CGFloat, nextValue: () -> CGFloat) {
+        value = max(value, nextValue())
     }
 }

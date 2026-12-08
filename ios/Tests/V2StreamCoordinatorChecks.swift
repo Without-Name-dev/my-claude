@@ -14,20 +14,39 @@ struct V2NetworkStatus {
     enum Availability { case offline, online }
     let availability: Availability
 }
+enum JSONValue: Equatable { case null }
 struct V2SessionEvent {
     let sessionId: String
     let eventId: String
-    let wireBytes: Int
+    var wireBytes: Int = 0
+    var type: String = "session.subscribed"
+    init(sessionId: String, eventId: String, wireBytes: Int) {
+        self.sessionId = sessionId; self.eventId = eventId; self.wireBytes = wireBytes
+    }
+    /// The coordinator's client-side signals use the wire-shaped initializer.
+    init(protocolVersion: String, eventId: String, sequence: Int, cursor: String,
+         type: String, sessionId: String, emittedAt: String, payload: JSONValue) {
+        self.sessionId = sessionId
+        self.eventId = eventId
+        self.type = type
+        self.wireBytes = 0
+    }
     static func subscribedMarker(sessionId: String) -> Self {
         Self(sessionId: sessionId, eventId: "subscribed", wireBytes: 1)
     }
 }
-enum HTTPError: Error { case streamOverflow }
+enum HTTPError: Error { case streamOverflow, unauthorized }
 struct V2ClientFailure {
-    enum Kind { case cancelled, transient }
-    let kind: Kind = .transient
-    let permitsAutomaticReconnect = true
-    init(_ error: Error) {}
+    enum Kind { case cancelled, transient, authentication }
+    let kind: Kind
+    let permitsAutomaticReconnect: Bool
+    init(_ error: Error) {
+        if let error = error as? HTTPError, case .unauthorized = error {
+            kind = .authentication; permitsAutomaticReconnect = false
+        } else {
+            kind = .transient; permitsAutomaticReconnect = true
+        }
+    }
 }
 @MainActor final class TimelineTrace {
     static let shared = TimelineTrace()
@@ -107,6 +126,37 @@ struct V2StreamCoordinatorChecks {
             // Expected: the dropped frame cannot be silently ignored.
         }
         coordinator.invalidate()
+
+        // A 401 on the unified socket is terminal: every observer must see the
+        // rejection, the owner must be told to sign out, and the process must
+        // NOT quietly settle on the legacy sockets that would 401 as well.
+        let authSocket = FakeSocket()
+        let authCoordinator = V2StreamCoordinator(
+            realtimeAPI: FakeRealtime(), streamAPI: V2StreamAPI(socket: authSocket))
+        var authenticationFailure: Error?
+        authCoordinator.onAuthenticationFailure = { authenticationFailure = $0 }
+        let authSubscription = Task { try await authCoordinator.sessionUpdates(id: "auth") }
+        try await waitForSocket(authSocket)
+        authSocket.continuation?.yield(.ready(serverTime: ""))
+        let authStream = try await authSubscription.value
+        authSocket.continuation?.finish(throwing: HTTPError.unauthorized)
+        var sawUnauthorized = false
+        do {
+            for try await _ in authStream {}
+            fatalError("a 401 must terminate the observer stream")
+        } catch HTTPError.unauthorized {
+            sawUnauthorized = true
+        }
+        precondition(sawUnauthorized, "observers must receive the authentication error")
+        precondition(authenticationFailure != nil, "sign-out callback must fire")
+        precondition(!authCoordinator.isUsingFallback, "a 401 must not fall back to legacy sockets")
+        do {
+            _ = try await authCoordinator.sessionUpdates(id: "after-auth")
+            fatalError("new consumers must receive the same rejection")
+        } catch HTTPError.unauthorized {
+            // Expected.
+        }
+        authCoordinator.invalidate()
         print("Realtime stream coordinator checks passed")
     }
 }

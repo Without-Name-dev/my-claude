@@ -26,7 +26,11 @@ nonisolated struct V2ClientFailure: Error, Hashable, LocalizedError {
             case .unauthorized: kind = .authentication
             case let .server(status, _, _):
                 switch status {
-                case 401, 403: kind = .authentication
+                // Only 401 means the session is gone. A 403 is an
+                // authorization decision (device unassigned, admin required,
+                // CSRF) and must surface in place without signing the account
+                // out — signing out would also drop every other screen.
+                case 401: kind = .authentication
                 case 404, 410: kind = .unavailable
                 case 408, 425, 429, 500...599: kind = .transient
                 default: kind = .rejected

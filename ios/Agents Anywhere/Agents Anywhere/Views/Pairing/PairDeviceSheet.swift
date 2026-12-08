@@ -5,6 +5,7 @@ struct PairDeviceSheet: View {
     @Environment(AppState.self) private var appState
     @Environment(\.dismiss) private var dismiss
     @Environment(\.openURL) private var openURL
+    @Environment(\.colorScheme) private var colorScheme
     @State private var path: [Step] = []
     @State private var name = String(localized: "New device")
     @State private var code = ""
@@ -209,7 +210,7 @@ struct PairDeviceSheet: View {
         if let setup = appState.nativeChatServices?.agentSetup,
            let request = setup.requests.first(where: { $0.id == credential.connector.id }) {
             if request.ready {
-                Label(String(localized: "设备已连接"), appSymbol: "checkmark.circle").font(.headline)
+                Label(String(localized: "设备已连接"), systemImage: "checkmark.circle.fill").font(.headline)
                 Text(String(localized: "\(credential.connector.name) is online. You can now choose which agents to configure and start on this device, or finish without adding any."))
                     .font(.footnote).foregroundStyle(.secondary)
                 AppGlassButton(String(localized: "配置 Agent"), style: .prominent) { setup.configure(request.id); dismiss() }
@@ -227,7 +228,7 @@ struct PairDeviceSheet: View {
         VStack(alignment: .leading, spacing: 14) {
             Text(command).font(.footnote.monospaced()).textSelection(.enabled)
                 .padding(16).frame(maxWidth: .infinity, alignment: .leading)
-                .background(Color(uiColor: .secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 18))
+                .background(AppTheme.surface2(colorScheme), in: RoundedRectangle(cornerRadius: AppRadius.md))
             AppGlassButton(copied ? String(localized: "已复制") : String(localized: "复制命令"), systemImage: copied ? "checkmark" : "doc.on.doc") {
                 UIPasteboard.general.string = command; copied = true
             }

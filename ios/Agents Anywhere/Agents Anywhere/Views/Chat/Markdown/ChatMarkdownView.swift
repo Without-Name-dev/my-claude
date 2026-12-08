@@ -3,8 +3,9 @@ import SwiftUI
 import Textual
 
 extension EnvironmentValues {
-    /// One Dynamic Type step below body; every block scales from this.
-    @Entry var chatMarkdownFont: Font = .callout
+    /// Reply body shares the same Dynamic Type role as user bubbles; reasoning
+    /// overrides this with the smaller `thought` role.
+    @Entry var chatMarkdownFont: Font = AppTypography.bodyText
 }
 
 struct ChatMarkdownView: View {
@@ -241,6 +242,7 @@ private struct MarkdownBlockView: View, Equatable {
     @Environment(\.dynamicTypeSize) private var dynamicType
     @Environment(\.displayScale) private var displayScale
     @Environment(\.layoutDirection) private var direction
+    @Environment(\.colorScheme) private var colorScheme
     @Environment(\.chatMarkdownFont) private var font
 
     static func == (lhs: Self, rhs: Self) -> Bool {
@@ -254,7 +256,7 @@ private struct MarkdownBlockView: View, Equatable {
         MarkdownBlockLayout(dynamicType: dynamicType, displayScale: displayScale, direction: direction,
                             generation: layoutGeneration) {
             StructuredText(String(block.digest), parser: ParsedMarkdownText(content: block.content))
-                .textual.structuredTextStyle(ChatMarkdownStyle(headingLedger: headingLedger))
+                .textual.structuredTextStyle(ChatMarkdownStyle(headingLedger: headingLedger, colorScheme: colorScheme))
                 .textual.imageAttachmentLoader(ChatImageLoader())
                 // Selection spans the whole message body. Interactive
                 // attachments publish exclusion rectangles, and nested
@@ -293,13 +295,14 @@ private struct ChatMarkdownStyle: StructuredText.Style {
     let headingStyle: ChatHeadingStyle
     let paragraphStyle = ChatParagraphStyle()
     let codeBlockStyle = ChatCodeBlockStyle()
+    let blockQuoteStyle: ChatBlockQuoteStyle
 
-    init(headingLedger: GlyphRevealLedger) {
+    init(headingLedger: GlyphRevealLedger, colorScheme: ColorScheme) {
         headingStyle = ChatHeadingStyle(ledger: headingLedger)
+        blockQuoteStyle = ChatBlockQuoteStyle(colorScheme: colorScheme)
     }
 
     var inlineStyle: InlineStyle { defaults.inlineStyle }
-    var blockQuoteStyle: ChatBlockQuoteStyle { ChatBlockQuoteStyle() }
     // Textual's defaults indent each level by 2em; a phone column needs ~1.4em.
     var listItemStyle: StructuredText.DefaultListItemStyle { .default(markerSpacing: .fontScaled(0.4)) }
     var unorderedListMarker: StructuredText.SymbolListMarker {
@@ -322,13 +325,15 @@ private struct ChatParagraphStyle: StructuredText.ParagraphStyle {
 
 /// A thin leading rule, like Web, instead of Textual's padded aside box.
 private struct ChatBlockQuoteStyle: StructuredText.BlockQuoteStyle {
+    let colorScheme: ColorScheme
+
     func makeBody(configuration: Configuration) -> some View {
         configuration.label
             .foregroundStyle(.secondary)
             .frame(maxWidth: .infinity, alignment: .leading)
             .textual.padding(.leading, .fontScaled(0.75))
             .overlay(alignment: .leading) {
-                Capsule().fill(.primary.opacity(0.18)).frame(width: 3).allowsHitTesting(false)
+                Capsule().fill(AppTheme.separator(colorScheme)).frame(width: 3).allowsHitTesting(false)
             }
     }
 }

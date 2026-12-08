@@ -20,7 +20,7 @@ struct ChatDetailNavigation: ViewModifier {
                 content
             }
         }
-        .background(Color(uiColor: .systemBackground))
+        .background(AppTheme.appBackground(colorScheme))
         .tint(AppTheme.primaryControlBackground(colorScheme))
     }
 }
@@ -106,6 +106,6 @@ private struct ChatToolbarSubtitle: View {
 
 struct SidebarMenuIcon: View {
     var body: some View {
-        AppSymbol("sidebar.left", size: 22).accessibilityHidden(true)
+        AppSymbol(systemName: "sidebar.left", size: 22).accessibilityHidden(true)
     }
 }

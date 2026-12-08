@@ -4,23 +4,32 @@ import UIKit
 struct ChatShellView: View {
     @Environment(AppState.self) private var appState
     @Environment(\.scenePhase) private var scenePhase
-    @Environment(\.horizontalSizeClass) private var horizontalSizeClass
+    @Environment(\.colorScheme) private var colorScheme
 
     @State private var sidebar = ChatSidebarState()
     @State private var newSessionPresentationID = UUID()
+    /// Archiving the open conversation navigates away, which looked like the
+    /// action also deleted it. A short-lived undo keeps the outcome reversible.
+    @State private var archivedUndo: ArchivedSessionUndo?
+    /// Bumped on every sidebar pick, so re-picking the current destination
+    /// still returns a compact split to the detail column.
+    @State private var selectionEventID = 0
     private var selection: ChatShellSelection {
         get { appState.chatSelection }
         nonmutating set { appState.chatSelection = newValue }
     }
 
     var body: some View {
-        // NavigationSplitView adapts to a single stack in a compact system size
-        // class. Use that same system trait for the drawer fallback, never a
-        // device model, screen measurement or custom window-width breakpoint.
+        // Split only on iPad. horizontalSizeClass flips to .regular on a Pro Max
+        // in landscape, which rebuilt the whole split view mid-rotation; the
+        // saved compact column keeps that transition stable instead.
+        // UIKit is already imported above; SwiftUI has no
+        // `EnvironmentValues.userInterfaceIdiom` key, so read UIDevice.
         let layout = ChatSidebarState.Layout.resolve(
-            hasRegularWidth: horizontalSizeClass == .regular
+            deviceIsPad: UIDevice.current.userInterfaceIdiom == .pad
         )
         sidebarLayout(layout)
+        .background(AppTheme.appBackground(colorScheme))
         .onChange(of: layout, initial: true) { _, next in sidebar.setLayout(next) }
         .task(id: NewSessionLoadKey(target: appState.nativeChatServices?.newSession.refreshKey,
             presentationID: newSessionPresentationID)) {
@@ -48,6 +57,30 @@ struct ChatShellView: View {
             appState.setVisibleSession(id)
         }
         .onDisappear { appState.setVisibleSession(nil) }
+        .overlay(alignment: .bottom) {
+            if let undo = archivedUndo {
+                HStack(spacing: 14) {
+                    Text(String(localized: "已归档「\(undo.title)」"))
+                        .font(.footnote.weight(.medium))
+                        .lineLimit(1)
+                    Spacer(minLength: 0)
+                    Button(String(localized: "撤销")) { undoArchive(undo) }
+                        .font(.footnote.weight(.semibold))
+                        .buttonStyle(.plain)
+                }
+                .padding(.horizontal, 16).padding(.vertical, 12)
+                .glassEffect(.regular, in: .rect(cornerRadius: 20))
+                .frame(maxWidth: 420)
+                .padding(.horizontal, 20).padding(.bottom, 24)
+                .transition(.move(edge: .bottom).combined(with: .opacity))
+            }
+        }
+        .task(id: archivedUndo?.id) {
+            guard let undo = archivedUndo else { return }
+            do { try await Task.sleep(for: .seconds(6)) } catch { return }
+            guard !Task.isCancelled, archivedUndo?.id == undo.id else { return }
+            archivedUndo = nil
+        }
     }
 
     private var agentSetupBinding: Binding<V2Connector?> {
@@ -86,10 +119,14 @@ struct ChatShellView: View {
         // Map and sort the session list once per body, not once per section.
         let sessions = sidebarSessions
         let services = appState.nativeChatServices
+        // A compact-width split ignores `columnVisibility`; the native host
+        // needs a value change to move back to the detail column after a pick.
+        let token = selectionToken
         return SidebarDrawer(
             isOpen: sidebarBinding(for: layout),
             presentation: layout == .regularSplit ? .nativeSidebar : .drawer,
-            configuration: .chat
+            configuration: .chat,
+            selectionToken: token
         ) { _ in
             ChatSidebarHeaderView()
         } sidebar: { safeAreaInsets in
@@ -129,6 +166,16 @@ struct ChatShellView: View {
             sidebar.setLayout(layout)
             sidebar.isOpen = isOpen
         })
+    }
+
+    private var selectionToken: String {
+        let destination: String
+        switch selection {
+        case .newSession: destination = "newSession"
+        case let .device(id): destination = "device:\(id)"
+        case let .session(id): destination = "session:\(id)"
+        }
+        return "\(selectionEventID):\(destination)"
     }
 
     private var selectedDeviceId: V2ConnectorID? {
@@ -202,7 +249,10 @@ struct ChatShellView: View {
                 let connectorID = session.metadata?.connectorId ?? appState.sessions.first { $0.id == id }?.connectorId
                 SessionChatView(session: session, services: services,
                     deviceName: appState.connectors.first { $0.id == connectorID }?.name,
-                    onMenu: toggleSidebar)
+                    onMenu: toggleSidebar,
+                    onRestoreArchived: {
+                        Task { _ = await appState.setSessionArchived(sessionId: id, archived: false) }
+                    })
                     .equatable()
                     .id(id)
             } else {
@@ -239,16 +289,19 @@ struct ChatShellView: View {
         // Reselecting this destination must also remount its local presentation
         // state, including the welcome reveal. The account still owns the draft.
         newSessionPresentationID = UUID()
+        selectionEventID &+= 1
         selection = .newSession
         sidebar.selectDestination()
     }
 
     private func openDevice(_ id: V2ConnectorID) {
+        selectionEventID &+= 1
         selection = .device(id)
         sidebar.selectDestination()
     }
 
     private func openSession(_ id: V2SessionID) {
+        selectionEventID &+= 1
         selection = .session(id)
         sidebar.selectDestination()
     }
@@ -272,10 +325,26 @@ struct ChatShellView: View {
 
     private func archiveSession(_ id: V2SessionID) {
         Task {
-            let shouldArchive = appState.sessions.first { $0.id == id }?.archived != true
+            let session = appState.sessions.first { $0.id == id }
+            let shouldArchive = session?.archived != true
             let changed = await appState.setSessionArchived(sessionId: id, archived: shouldArchive)
-            if changed && shouldArchive, selectedSessionId == id {
-                selection = .newSession
+            guard changed else { return }
+            if shouldArchive {
+                // Archiving the open conversation jumps to a blank session.
+                // Offer an immediate undo instead of making that look final.
+                if selectedSessionId == id { selection = .newSession }
+                archivedUndo = ArchivedSessionUndo(id: id, title: session?.title ?? String(localized: "会话"))
+            } else if archivedUndo?.id == id {
+                archivedUndo = nil
+            }
+        }
+    }
+
+    private func undoArchive(_ undo: ArchivedSessionUndo) {
+        archivedUndo = nil
+        Task {
+            if await appState.setSessionArchived(sessionId: undo.id, archived: false) {
+                openSession(undo.id)
             }
         }
     }
@@ -301,6 +370,11 @@ struct ChatShellView: View {
     }
 }
 
+private struct ArchivedSessionUndo: Identifiable, Equatable {
+    let id: V2SessionID
+    let title: String
+}
+
 private struct NewSessionLoadKey: Equatable {
     let target: NewSessionRefreshKey?
     let presentationID: UUID
@@ -311,8 +385,10 @@ private struct ChatShellPlaceholderPage: View {
     let title: String
     let onOpenSidebar: () -> Void
 
+    @Environment(\.colorScheme) private var colorScheme
+
     var body: some View {
-        Color(.systemBackground)
+        AppTheme.appBackground(colorScheme)
             .overlay {
                 if isConnecting {
                     Label(String(localized: "正在连接，首次同步后即可保留本地内容"), appSymbol: "network")

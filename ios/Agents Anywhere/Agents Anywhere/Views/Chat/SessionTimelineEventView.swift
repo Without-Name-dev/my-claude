@@ -64,6 +64,7 @@ struct SessionTimelineEventView: View {
     let cwd: String?
     let disclosures: TimelineDisclosureState
     let onFile: (String) -> Void
+    @Environment(\.colorScheme) private var colorScheme
 
     var body: some View {
         let value = row.entry(cwd: cwd)
@@ -76,15 +77,16 @@ struct SessionTimelineEventView: View {
                     ChatMarkdownView(text: row.text, isStreaming: row.value.isStreamingText, resolvesFileReferences: true,
                                      layoutGeneration: row.layoutGeneration)
                         .padding(.leading, 24).foregroundStyle(.secondary)
-                        // Reasoning stays well below the reply text.
-                        .environment(\.chatMarkdownFont, .caption2)
+                        // Reasoning is one Dynamic Type step below the reply body.
+                        .environment(\.chatMarkdownFont, AppTypography.thought)
                 }
             }
         case .compact:
             HStack(spacing: 12) {
-                Rectangle().fill(.quaternary).frame(height: 1)
-                Text(value.title).font(.caption).foregroundStyle(row.value.status.isFailure ? Color.red : .secondary).fixedSize()
-                Rectangle().fill(.quaternary).frame(height: 1)
+                Rectangle().fill(AppTheme.separator(colorScheme)).frame(height: 1)
+                Text(value.title).font(.caption2)
+                    .foregroundStyle(row.value.status.isFailure ? AppTheme.danger(colorScheme) : .secondary).fixedSize()
+                Rectangle().fill(AppTheme.separator(colorScheme)).frame(height: 1)
             }.padding(.vertical, 8)
         case .tool:
             if value.hasToolDetails {
@@ -105,7 +107,8 @@ struct SessionTimelineEventView: View {
         case .marker:
             if let detail = value.detail {
                 TimelineFold(id: row.id, title: value.title, symbol: value.symbol, status: row.value.status, disclosures: disclosures) {
-                    TimelineCodePanel(label: String(localized: "Details"), code: detail.formattedJSON).clipShape(.rect(cornerRadius: 14))
+                    TimelineCodePanel(label: String(localized: "Details"), code: detail.formattedJSON)
+                        .clipShape(.rect(cornerRadius: AppRadius.md, style: .continuous))
                 }
             } else { TimelineMarkerRow(title: value.title, symbol: value.symbol, status: row.value.status) }
         }
@@ -118,6 +121,8 @@ struct TimelineMarkerRow: View {
     let status: V2TimelineItemStatus
     var expanded: Bool?
     var accessory: String?
+    @Environment(\.colorScheme) private var colorScheme
+
     var body: some View {
         HStack(spacing: 8) {
             if let expanded { AppSymbol(expanded ? "chevron.down" : "chevron.right", size: 10).frame(width: 10) }
@@ -127,7 +132,7 @@ struct TimelineMarkerRow: View {
                 .frame(maxWidth: .infinity, alignment: .leading)
             if let accessory { AppSymbol(accessory, size: 14) }
         }
-        .foregroundStyle(status.isFailure ? Color.red : .primary)
+        .foregroundStyle(status.isFailure ? AppTheme.danger(colorScheme) : .primary)
         // Consecutive tool rows read as one list; the full-width row stays tappable.
         .frame(minHeight: 32).contentShape(Rectangle())
         .accessibilityElement(children: .combine)
@@ -151,7 +156,7 @@ private struct TimelineToolDetails: View {
             }
             ForEach(changes) { change in TimelineFileChangeView(change: change, onFile: onFile) }
             if let output = value.output { TimelineCodePanel(label: String(localized: "Output"), code: output) }
-        }.clipShape(.rect(cornerRadius: 14))
+        }.clipShape(.rect(cornerRadius: AppRadius.md, style: .continuous))
     }
 }
 
@@ -213,19 +218,21 @@ private struct TimelineFold<Content: View>: View {
 private struct TimelineFileChangeView: View {
     let change: TimelineFileChange
     let onFile: (String) -> Void
+    @Environment(\.colorScheme) private var colorScheme
     var body: some View {
         VStack(spacing: 0) {
             HStack(spacing: 8) {
                 AppSymbol("doc.text").foregroundStyle(.secondary)
-                Text(change.action.label).font(.caption2).padding(5).background(.quaternary, in: .rect(cornerRadius: 5))
+                Text(change.action.label).font(.caption2).padding(5)
+                    .background(AppTheme.surface3(colorScheme), in: .rect(cornerRadius: AppRadius.xs, style: .continuous))
                 Button { if let path = change.path { onFile(path) } } label: {
                     Text(change.displayPath).font(.system(.caption, design: .monospaced)).lineLimit(1).truncationMode(.middle)
                         .frame(maxWidth: .infinity, alignment: .leading)
                 }.buttonStyle(.plain).disabled(change.path == nil).accessibilityHint(String(localized: "在 Web 预览中打开文件"))
                 AppSymbol("arrow.up.right", size: 12).foregroundStyle(.secondary)
-            }.padding(.horizontal, 12).frame(minHeight: 44).background(.quaternary.opacity(0.4))
+            }.padding(.horizontal, 12).frame(minHeight: 44).background(AppTheme.surface2(colorScheme))
             if let code = change.diff ?? change.code { TimelineCodePanel(label: change.diff == nil ? String(localized: "代码") : String(localized: "差异"), code: code, isDiff: change.diff != nil) }
-        }.background(Color(uiColor: .secondarySystemBackground))
+        }.background(AppTheme.surface2(colorScheme))
     }
 }
 
@@ -237,6 +244,7 @@ struct TimelineCodePanel: View {
     /// A monotonic counter: the haptic fires on each copy, never on the 2 s reset.
     @State private var copyCount = 0
     @State private var memo = PanelMemo()
+    @Environment(\.colorScheme) private var colorScheme
     @ScaledMetric(relativeTo: .caption) private var rowHeight: CGFloat = 19
     /// Diff parsing and line counting repeat only when the code changes, not
     /// when the copy feedback or a neighbouring row invalidates this body.
@@ -268,7 +276,7 @@ struct TimelineCodePanel: View {
                 .buttonStyle(.plain).accessibilityLabel(copied ? String(localized: "已复制") : String(localized: "复制 \(label)"))
                 .sensoryFeedback(.success, trigger: copyCount)
                 .task(id: copied) { if copied { try? await Task.sleep(for: .seconds(2)); copied = false } }
-            }.padding(.leading, 12).foregroundStyle(.secondary).background(.quaternary.opacity(0.3))
+            }.padding(.leading, 12).foregroundStyle(.secondary).background(AppTheme.surface2(colorScheme))
             ScrollView([.horizontal, .vertical]) {
                 if isDiff {
                     LazyVStack(alignment: .leading, spacing: 0) {
@@ -292,9 +300,14 @@ struct TimelineCodePanel: View {
             }
             .frame(height: min(320, max(76, CGFloat(panel.lineCount) * rowHeight + 24)))
             if displayCode.count < code.count { Text(String(localized: "预览已截断，复制可获取完整内容")).font(.caption).foregroundStyle(.secondary).padding(8) }
-        }.background(Color(uiColor: .secondarySystemBackground))
+        }.background(AppTheme.surface2(colorScheme))
     }
     private func diffColor(_ kind: TimelineDiff.Line.Kind) -> Color {
-        switch kind { case .add: .green; case .delete: .red; case .hunk, .file, .annotation: .secondary; case .context: .primary }
+        switch kind {
+        case .add: AppTheme.success(colorScheme)
+        case .delete: AppTheme.danger(colorScheme)
+        case .hunk, .file, .annotation: .secondary
+        case .context: .primary
+        }
     }
 }

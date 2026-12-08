@@ -106,7 +106,7 @@ struct DeviceAgentSection: View {
             Menu {
                 actions(runtime)
             } label: {
-                AppSymbol("ellipsis", size: 18).foregroundStyle(.secondary)
+                AppSymbol(systemName: "ellipsis", size: 18).foregroundStyle(.secondary)
                     .frame(width: 36, height: 44).contentShape(.rect)
             }
             .buttonStyle(.plain).disabled(!canManage(runtime))

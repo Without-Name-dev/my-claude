@@ -102,7 +102,10 @@ struct ProjectSelectionSheet: View {
             if let path = model.homePath, model.selectWorkspace(path) { dismiss() }
         } label: {
             HStack(spacing: 12) {
-                AppSymbol("house")
+                // No "house" asset is generated (the Lucide mapping has no
+                // House entry), so AppSymbol would fall back to a question
+                // mark. Use the system symbol instead of adding an asset here.
+                Image(systemName: "house.fill").font(.body)
                 VStack(alignment: .leading, spacing: 5) {
                     Text(String(localized: "Home 目录")).foregroundStyle(.primary)
                     Text(model.homePath ?? String(localized: "正在解析设备家目录…"))

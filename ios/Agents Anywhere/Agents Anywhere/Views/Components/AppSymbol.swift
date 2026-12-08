@@ -2,22 +2,60 @@ import SwiftUI
 
 /// Web's Lucide paths rendered as native template vectors. Native controls keep
 /// their system drawing; app-owned actions share this mapping across screens.
+///
+/// `init(systemName:)` is the SF Symbols passthrough for controls whose native
+/// glyph is the intended design (menus, close/stop buttons, empty states).
+/// Brand and Agent artwork stays on the asset path.
 struct AppSymbol: View {
-    let name: String
+    private enum Source {
+        case asset(String)
+        case system(String)
+    }
+
+    private let source: Source
     @ScaledMetric(relativeTo: .body) private var size: CGFloat = 20
 
     init(_ name: String, size: CGFloat = 20) {
-        self.name = name
+        source = .asset(name)
+        _size = ScaledMetric(wrappedValue: size, relativeTo: .body)
+    }
+
+    init(systemName: String, size: CGFloat = 20) {
+        source = .system(systemName)
+        _size = ScaledMetric(wrappedValue: size, relativeTo: .body)
+    }
+
+    /// Controls that take an SF Symbol name (AppGlassButton, standard buttons)
+    /// must not route through the Lucide asset table. This is the same SF
+    /// passthrough as `init(systemName:)`, named for that call site.
+    init(systemImage: String, size: CGFloat = 20) {
+        source = .system(systemImage)
         _size = ScaledMetric(wrappedValue: size, relativeTo: .body)
     }
 
     private var image: Image {
-        if let asset = AppSymbolAssets.names[name] { Image(asset) }
-        else { Image("aa-CircleHelp") }
+        switch source {
+        case let .asset(name):
+            if let asset = AppSymbolAssets.names[name] { return Image(asset) }
+            return Image("aa-CircleHelp")
+        case let .system(name):
+            return Image(systemName: name)
+        }
     }
 
-    var body: some View {
-        image.resizable().scaledToFit().frame(width: size, height: size).accessibilityHidden(true)
+    @ViewBuilder var body: some View {
+        switch source {
+        case .asset:
+            // Brand vectors are sized by the template drawing itself.
+            image.resizable().scaledToFit().frame(width: size, height: size)
+                .accessibilityHidden(true)
+        case .system:
+            // SF Symbols are already optical-sized glyphs; `.resizable()` plus
+            // a fixed frame distorted them. `.font` follows the scaled metric
+            // and keeps Dynamic Type behaviour.
+            image.font(.system(size: size))
+                .accessibilityHidden(true)
+        }
     }
 
     func resizable() -> Image { image.resizable() }

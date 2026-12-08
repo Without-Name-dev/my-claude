@@ -11,7 +11,7 @@ struct ChatPageContentColumn: ViewModifier {
     func body(content: Content) -> some View {
         content
             .padding(.horizontal, horizontalInset ?? systemMargin).padding(.top, 16)
-            .frame(maxWidth: 760).frame(maxWidth: .infinity)
+            .frame(maxWidth: AppLayout.readingColumn).frame(maxWidth: .infinity)
             .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { containerWidth = $0 }
     }
 

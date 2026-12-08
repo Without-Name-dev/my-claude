@@ -70,6 +70,10 @@ struct ChatTimelineView: View {
                         "\($0.id):\($0.notice.revision):\($0.isVisible)"
                     },
                     isRunning: model.isRunning,
+                    // A freshly created session is staged as `.accepted` on the
+                    // bound id without going through sendDraft's awaiting id.
+                    isAwaitingReply: model.session.awaitingReplyID != nil
+                        || model.session.pendingMessages.contains { $0.delivery == .accepted },
                     hasOlderItems: model.session.hasOlderItems,
                     hasNewerItems: model.session.hasNewerItems,
                     hasPendingUserMessage: !model.timeline.pendingMessages.isEmpty || !model.session.pendingMessages.isEmpty,
@@ -408,23 +412,27 @@ struct ChatTimelineView: View {
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .overlay(alignment: .top) {
-            if let notice = model.timeline.syncNotice {
-                Button {
-                    model.timeline.dismissSyncNotice(id: notice.id)
-                } label: {
-                    Text(String(localized: "已同步 \(notice.messageCount) 条消息"))
-                        .font(.caption.weight(.medium))
-                        .padding(.horizontal, 12).padding(.vertical, 8)
-                        .glassEffect(.regular, in: .capsule)
-                }
-                .buttonStyle(.plain)
-                .accessibilityHint(String(localized: "轻点关闭提示"))
-                .padding(.top, 8)
-                .task(id: notice.id) {
-                    do { try await Task.sleep(for: .seconds(3)) } catch { return }
-                    model.timeline.dismissSyncNotice(id: notice.id)
+            // Collect transient top banners in one stack so a sync notice and
+            // any future error/offline banner cannot overlap.
+            VStack(spacing: 8) {
+                if let notice = model.timeline.syncNotice {
+                    Button {
+                        model.timeline.dismissSyncNotice(id: notice.id)
+                    } label: {
+                        Text(String(localized: "已同步 \(notice.messageCount) 条消息"))
+                            .font(.caption.weight(.medium))
+                            .padding(.horizontal, 12).padding(.vertical, 8)
+                            .glassEffect(.regular, in: .capsule)
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityHint(String(localized: "轻点关闭提示"))
+                    .task(id: notice.id) {
+                        do { try await Task.sleep(for: .seconds(3)) } catch { return }
+                        model.timeline.dismissSyncNotice(id: notice.id)
+                    }
                 }
             }
+            .padding(.top, 8)
         }
         .onDisappear {
             viewportUpdates.cancel(); historyUpdates.cancel(); prewarmUpdates.cancel()
@@ -649,6 +657,7 @@ private struct ChatTimelineContent: View, Equatable {
     /// Snapshot of id/revision/visibility captured when this value was built.
     let noticeSignature: [String]
     let isRunning: Bool
+    let isAwaitingReply: Bool
     let hasOlderItems: Bool
     let hasNewerItems: Bool
     let hasPendingUserMessage: Bool
@@ -661,6 +670,12 @@ private struct ChatTimelineContent: View, Equatable {
     let onOlderPromptVisibility: (Bool) -> Void
     let onTailVisibility: (TimelineTailVisibility.Region, Bool) -> Void
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    /// The transcript stays a plain stack (see the note below), but a page can
+    /// hold a thousand loaded rows. Only the newest window is realized, so a
+    /// streamed token cannot force the entire history to re-layout. Older
+    /// already-loaded groups are revealed by the explicit pager at the top.
+    @State private var renderedGroupLimit = 200
+    private static let renderWindowIncrement = 200
 
     static func == (lhs: Self, rhs: Self) -> Bool {
         lhs.model === rhs.model && lhs.latestPullReady == rhs.latestPullReady && lhs.isLoadingLatest == rhs.isLoadingLatest
@@ -668,6 +683,7 @@ private struct ChatTimelineContent: View, Equatable {
             && lhs.keepsOlderPrompt == rhs.keepsOlderPrompt && lhs.historyAnchor == rhs.historyAnchor
             && lhs.timelineRevision == rhs.timelineRevision
             && lhs.noticeSignature == rhs.noticeSignature && lhs.isRunning == rhs.isRunning
+            && lhs.isAwaitingReply == rhs.isAwaitingReply
             && lhs.hasOlderItems == rhs.hasOlderItems && lhs.hasNewerItems == rhs.hasNewerItems
             && lhs.hasPendingUserMessage == rhs.hasPendingUserMessage
             && lhs.subagentActivity == rhs.subagentActivity
@@ -681,6 +697,10 @@ private struct ChatTimelineContent: View, Equatable {
         let noticesByTarget = Dictionary(grouping: visibleNotices.filter { $0.timelineTargetID != nil }) { $0.timelineTargetID! }
         let actions = TimelineTurnActions.build(groups: groups, suppressLatest: isRunning || hasNewerItems,
             hasPendingUserMessage: !hasNewerItems && hasPendingUserMessage)
+        // Keep the newest groups realized. The hidden prefix is already in
+        // memory; paging it in is a local window change, not a server read.
+        let renderedGroups = groups.count > renderedGroupLimit
+            ? Array(groups.suffix(renderedGroupLimit)) : groups
         // Cache content-space frames without publishing SwiftUI state. Visibility
         // callbacks select the actual row under the reader when history loads.
         let anchorGroup = historyAnchor.flatMap { anchor in groups.first { $0.rows.contains { $0.id == anchor.anchorRowID } } }
@@ -689,11 +709,25 @@ private struct ChatTimelineContent: View, Equatable {
         // wrong the moment the row is realized. Content height then swings by
         // hundreds of points while the reader scrolls (the on-device trace
         // showed ±1000pt per sample), which moves the content they are reading
-        // and makes the history restore compute a target from a guess. With
-        // every row laid out for real, the geometry the follow and restore
-        // paths read is exact. NATIVE_CHAT.md records this as the original
-        // design; the lazy column was the regression.
+        // and makes the history restore compute a target from a guess. Every
+        // realized row is laid out for real, so the geometry the follow and
+        // restore paths read is exact; the bounded window keeps that true for
+        // the visible tail without paying for a thousand hidden rows.
+        // NATIVE_CHAT.md records this as the original design; the lazy column
+        // was the regression.
         VStack(alignment: .leading, spacing: 20) {
+            if renderedGroups.count < groups.count {
+                Button {
+                    renderedGroupLimit = min(groups.count,
+                        renderedGroupLimit + Self.renderWindowIncrement)
+                } label: {
+                    Text(String(localized: "显示更早的消息"))
+                        .frame(maxWidth: .infinity, minHeight: 44)
+                        .contentShape(Rectangle())
+                }
+                .font(.footnote)
+                .frame(maxWidth: .infinity, minHeight: 44)
+            }
             if hasOlderItems || keepsOlderPrompt {
                 Group {
                     if isLoadingOlder {
@@ -716,7 +750,7 @@ private struct ChatTimelineContent: View, Equatable {
                 .font(.footnote).frame(maxWidth: .infinity, minHeight: 44)
                 .onScrollVisibilityChange(threshold: 0.9) { onOlderPromptVisibility($0) }
             }
-            ForEach(groups) { group in
+            ForEach(renderedGroups) { group in
                 SessionTimelineGroupView(group: group, chat: model, onAttachment: onAttachment, onFile: onFile,
                     turnAction: actions[group.id],
                     inlineNotices: group.rows.flatMap { noticesByTarget[$0.id] ?? [] })
@@ -756,8 +790,20 @@ private struct ChatTimelineContent: View, Equatable {
             }
             ForEach(model.timeline.pendingMessages) { pending in
                 PendingMessageRow(pending: pending, chat: model, onAttachment: onAttachment,
-                    onDismiss: { model.session.dismissPendingMessage(id: pending.id) })
+                    onDismiss: { model.session.dismissPendingMessage(id: pending.id) },
+                    onCancelSend: { model.session.cancelSend(id: pending.id) })
                     .id(pending.id)
+            }
+            if isAwaitingReply && !isRunning {
+                // The header reports it too, but the person is looking at the
+                // tail of the transcript right after sending.
+                HStack(spacing: 8) {
+                    ProgressView().controlSize(.small)
+                    Text(String(localized: "思考中…")).font(.footnote).foregroundStyle(.secondary)
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .accessibilityElement(children: .combine)
+                .transition(.opacity)
             }
             if hasNewerItems {
                 Button(action: onLoadLatest) {

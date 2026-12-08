@@ -408,9 +408,16 @@ final class NewSessionModel {
         error = creationUncertain ? String(localized: "请先检查会话列表，确认上次创建结果后再发送。") : nil
         saveDraft()
         // focusDevice() dropped the prepared target and the screen's load task
-        // will not run again (the selection did not change), so prepare here or
-        // the send button stays disabled on the restored draft.
-        Task { await prepareTarget() }
+        // will not run again (the selection did not change). The restored
+        // selection's inventory may not be in memory yet, so load it first:
+        // prepareTarget() with an empty inventory finds no runtime and leaves
+        // the send button disabled forever.
+        Task { [weak self] in
+            guard let self else { return }
+            await self.loadInventory(meta.connectorId)
+            guard self.isValid, self.connectorID == meta.connectorId else { return }
+            await self.prepareTarget()
+        }
     }
 
     /// Explicitly reviewed by the user. Network recovery alone never retries creation.

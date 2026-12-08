@@ -220,6 +220,30 @@ final class V2SessionModel: Identifiable {
         return pending
     }
 
+    /// Explicitly aborts an in-flight attachment upload/send. The staged
+    /// bubble is removed and its content is handed back to the composer; this
+    /// is a user request, not a delivery failure.
+    func cancelSend(id: String) {
+        guard let task = sendTasks[id],
+              let pending = pendingMessages.first(where: { $0.id == id }),
+              pending.delivery == .sending,
+              pending.attachments.contains(where: { $0.uploaded == nil })
+        else { return }
+        task.cancel()
+        // Clean up here as well: a task that was cancelled before it started
+        // exits through its first guard without running deliver()'s catch.
+        // When the composer already holds other input, leave the bubble in
+        // place; deliver() marks it cancelled so the text can be recovered
+        // instead of being silently dropped.
+        guard draft.isEmpty, composer.attachments.isEmpty, !composer.isComposing else { return }
+        pendingMessages.removeAll { $0.id == id }
+        if awaitingReplyID == id { awaitingReplyID = nil }
+        draft = pending.content; committedDraft = pending.content
+        composer.attachments = pending.attachments; draftAttachmentIDs = pending.attachmentIDs
+        pending.didRestoreDraft = true
+        repository?.localWorkDidChange(sessionID: self.id)
+    }
+
     private func deliver(
         _ pending: V2PendingMessage,
         content: String,
@@ -246,6 +270,24 @@ final class V2SessionModel: Identifiable {
             guard isValid else { return }
             if awaitingReplyID == pending.id { awaitingReplyID = nil }
             let failure = V2ClientFailure(error)
+            if failure.kind == .cancelled, !didSubmit {
+                // Explicit Cancel during the upload. When the composer is
+                // free the text goes back there and the bubble disappears; if
+                // it already holds other input, keep the bubble as a
+                // recoverable "已取消" record instead of dropping the text.
+                if generation == sendGeneration && draft.isEmpty && composer.attachments.isEmpty && !composer.isComposing {
+                    pendingMessages.removeAll { $0.id == pending.id }
+                    draft = pending.content; committedDraft = pending.content
+                    composer.attachments = pending.attachments; draftAttachmentIDs = pending.attachmentIDs
+                    pending.didRestoreDraft = true
+                    repository.localWorkDidChange(sessionID: id)
+                    return
+                }
+                let cancelled = V2ClientFailure(kind: .cancelled, message: String(localized: "已取消"))
+                pending.update(.rejected(cancelled))
+                repository.localWorkDidChange(sessionID: id)
+                return
+            }
             actionFailure = failure
             pending.update(!didSubmit || V2ClientFailure.isDefiniteWriteRejection(error) ? .rejected(failure) : .uncertain(failure))
             if pending.delivery == .confirmed { clearDraft(ifMatching: pending) }
@@ -259,6 +301,67 @@ final class V2SessionModel: Identifiable {
             }
         }
         repository.localWorkDidChange(sessionID: id)
+    }
+
+    enum FailedSendRetry: Equatable {
+        /// A definitely-rejected message was staged back into the composer;
+        /// the caller may send it once for this explicit tap.
+        case resend
+        /// The write may already have reached the server, the composer holds
+        /// other input, or this is a local creation. Only focus and explain.
+        case manual
+    }
+
+    /// The inline "retry" action for a failed send.
+    ///
+    /// A write is never replayed silently: an uncertain outcome could produce
+    /// a duplicate. Only a definitely-rejected message (and only when the
+    /// composer is free) is moved back for the caller to send once; anything
+    /// else just focuses the composer with an explanation.
+    func prepareFailedSendRetry() -> FailedSendRetry? {
+        // Another send is still in flight; retrying an older failure now could
+        // deliver two turns out of order.
+        guard !pendingMessages.contains(where: { $0.delivery == .sending || $0.delivery == .accepted }) else { return nil }
+        guard let pending = pendingMessages.last(where: {
+            switch $0.delivery {
+            case .rejected, .uncertain: return true
+            default: return false
+            }
+        }) else { return nil }
+        let definitelyRejected: Bool
+        if case .rejected = pending.delivery { definitelyRejected = true } else { definitelyRejected = false }
+        let composerIsFree = draft.isEmpty && composer.attachments.isEmpty
+        // The failure path may already have moved this exact message back into
+        // the composer. That is not "the person typed something else", and the
+        // retry must resend it rather than accuse them of editing the draft.
+        let composerMatchesPending = matchesComposer(pending)
+        if composerIsFree {
+            draft = pending.content; committedDraft = pending.content
+            composer.attachments = pending.attachments; draftAttachmentIDs = pending.attachmentIDs
+            pending.didRestoreDraft = true
+            repository?.draftDidChange(sessionID: id)
+        }
+        composer.isFocused = true
+        if definitelyRejected, composerIsFree || composerMatchesPending, !isLocalCreation {
+            // This bubble is replaced by the send the caller is about to make.
+            pendingMessages.removeAll { $0.id == pending.id }
+            repository?.localWorkDidChange(sessionID: id)
+            return .resend
+        }
+        restoreNotice = definitelyRejected
+            ? String(localized: "输入框已有其他内容，请确认后再发送。")
+            : String(localized: "发送结果未知，请确认内容后手动点发送。")
+        return .manual
+    }
+
+    /// True when the composer holds exactly this pending message because the
+    /// failure path (or an archive restore) put it there, not because the
+    /// person typed something new.
+    private func matchesComposer(_ pending: V2PendingMessage) -> Bool {
+        pending.didRestoreDraft
+            && draft == pending.content
+            && draftAttachmentIDs == pending.attachmentIDs
+            && composer.attachments.map(\.id) == pending.localAttachmentIDs
     }
 
     /// An explicit UI action may dismiss a reviewed outcome; it never resends it.
@@ -276,6 +379,9 @@ final class V2SessionModel: Identifiable {
         if connection != observation.connection { connection = observation.connection }
         if self.network != network { self.network = network }
         if failure != observation.error { failure = observation.error }
+        // Captured before runtime.update() below: whether the agent stopped
+        // without replying depends on the status it left, not just the new one.
+        let previousStatus = runtime.state?.status
         if runtime.update(data, connected: connection == .connected) { notices.update(runtime.notices, sessionID: id) }
         if hasOlderItems != (data?.hasOlderItems ?? false) { hasOlderItems = data?.hasOlderItems ?? false }
         if hasNewerItems != (data?.hasNewerItems ?? false) { hasNewerItems = data?.hasNewerItems ?? false }
@@ -303,10 +409,20 @@ final class V2SessionModel: Identifiable {
         }
         if !pendingMessages.isEmpty { for item in items { confirmEcho(item) } }
         if let id = awaitingReplyID, let data {
-            let agentStarted = data.liveStateIsFresh && [.running, .waiting, .pending, .error].contains(data.state?.status ?? .unknown)
+            let status = data.state?.status ?? .unknown
+            // The runtime spells the terminal states stopping/disconnected; a
+            // turn that ends without producing a reply (cancel, stop, crash)
+            // used to leave the "waiting for reply" label up forever.
+            let settled: Set<V2RuntimeStatus> = [.waitingApproval, .idle, .stopping, .disconnected]
+            let statusChanged = previousStatus.map { $0 != status } ?? false
+            let agentStarted = data.liveStateIsFresh && [.running, .waiting, .pending, .error].contains(status)
             let user = data.items.first { $0.role == .user && $0.source["clientMessageId"]?.stringValue == id }
             let hasReply = user.map { user in data.items.contains { $0.orderSeq > user.orderSeq && $0.role != .user && $0.type != .turnStart } } ?? false
-            if agentStarted || hasReply { awaitingReplyID = nil }
+            // An already-settled status at send time must not clear the label
+            // before the agent has even started; require a transition (or an
+            // authoritative echo showing the turn did not run).
+            let didSettle = settled.contains(status) && (statusChanged || user != nil)
+            if didSettle || agentStarted || hasReply { awaitingReplyID = nil }
         }
     }
 

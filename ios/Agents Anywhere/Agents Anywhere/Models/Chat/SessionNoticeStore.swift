@@ -28,8 +28,8 @@ final class SessionNoticeModel: Identifiable {
     var timelineTargetID: String? {
         notice.source["timelineItemId"]?.stringValue ?? notice.context["timelineItemId"]?.stringValue
     }
-    func blocks(_ sessionID: String) -> Bool {
-        isVisible && notice.type == "interaction"
+    func blocks(_ sessionID: String, at now: Date = Date()) -> Bool {
+        isVisible && !isExpired(at: now) && notice.type == "interaction"
             && notice.blocking?.scope == "session" && notice.blocking?.targetId == sessionID
     }
     var expiresAt: Date? { V2Timestamp.date(notice.expiresAt) }
@@ -134,12 +134,21 @@ final class SessionNoticeStore {
     private(set) var notices: [SessionNoticeModel] = []
     var hasDraft: Bool { notices.contains { $0.hasDraft } }
     func update(_ values: [V2RuntimeNotice], sessionID: String) {
-        // A snapshot carrying the same notice id twice used to trap here.
+        // A snapshot carrying the same notice id twice used to trap here. Fold
+        // duplicates into one row (later revisions win via SessionNoticeModel's
+        // revision guard) instead of publishing the same id twice.
         let existing = Dictionary(notices.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
-        let updated = values.filter { $0.sessionId == sessionID }.map { value in
+        var indexByID: [String: Int] = [:]
+        var updated: [SessionNoticeModel] = []
+        for value in values where value.sessionId == sessionID {
+            if let index = indexByID[value.id] {
+                updated[index].update(value)
+                continue
+            }
             let model = existing[value.id] ?? SessionNoticeModel(value)
             model.update(value)
-            return model
+            indexByID[value.id] = updated.count
+            updated.append(model)
         }
         if notices.map(\.id) != updated.map(\.id) { notices = updated }
     }

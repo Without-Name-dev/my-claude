@@ -207,7 +207,7 @@ private struct WorkspaceDirectoryView: View {
             }
 
             if model.isTruncated {
-                Label(String(localized: "Some files are not shown."), appSymbol: "ellipsis.circle")
+                Label(String(localized: "Some files are not shown."), systemImage: "ellipsis.circle")
                     .font(.footnote)
                     .foregroundStyle(.secondary)
             }

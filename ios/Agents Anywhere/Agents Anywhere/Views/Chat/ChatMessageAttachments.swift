@@ -166,10 +166,18 @@ struct ChatComposerAttachment: View {
             // Inside the tile on purpose: the tray is a horizontal ScrollView,
             // which clips anything drawn outside the item's bounds, so an
             // offset badge never appeared.
+            // The SVG asset is a single-color template, so .palette ignored its
+            // second color and the x vanished over light photos. Draw our own
+            // dark disc over white, and grow the hit area to 44pt while keeping
+            // the visible badge small.
             Button(action: onRemove) {
-                AppSymbol("xmark.circle.fill").symbolRenderingMode(.palette)
-                    .foregroundStyle(.white, .black.opacity(0.7)).font(.system(size: 20))
-                    .frame(width: 32, height: 32).contentShape(Rectangle())
+                ZStack {
+                    Circle().fill(.black.opacity(0.65))
+                    AppSymbol(systemName: "xmark", size: 11).foregroundStyle(.white)
+                }
+                .frame(width: 20, height: 20)
+                .frame(width: 44, height: 44, alignment: .topTrailing)
+                .contentShape(Rectangle())
             }.buttonStyle(.plain).padding(2).accessibilityLabel(String(localized: "移除 \(attachment.name)"))
         }
         .task(id: attachment.id) {

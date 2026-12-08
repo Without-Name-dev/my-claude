@@ -45,7 +45,10 @@ struct SessionInteractionDock: View {
                 let index = old.firstIndex(of: selectedID ?? "") ?? 0
                 selectedID = next.isEmpty ? nil : next[min(index, next.count - 1)]
             }
-            .padding(.horizontal, 24)
+            // Match the composer's collapsed leading/trailing edge so the
+            // approval card sits directly above the input field.
+            .padding(.horizontal, ChatControlMetrics.collapsedHorizontalInset)
+            .animation(reduceMotion ? nil : .smooth(duration: 0.24), value: items.map(\.id))
             .transition(.move(edge: .bottom).combined(with: .opacity))
         }
     }

@@ -1,5 +1,16 @@
 import Foundation
 
+/// Why a write did not land. `tooLarge` is permanent for the same payload;
+/// retrying it only re-encodes a multi-megabyte archive on a timer, so callers
+/// must stop scheduling instead of treating it like a transient disk error.
+nonisolated enum V2LocalSaveOutcome: Equatable, Sendable {
+    case saved
+    /// The encoded payload exceeded the per-file ceiling.
+    case tooLarge
+    /// Disk full, sandbox unavailable, or the store was closed mid-write.
+    case failed
+}
+
 /// Serial, bounded disk I/O off the main actor. Account invalidation closes this
 /// handle before deleting it, so an in-flight save cannot recreate signed-out data.
 actor V2LocalStore {
@@ -22,24 +33,29 @@ actor V2LocalStore {
     /// Returns whether the archive was written, so a refused write can be
     /// retried instead of silently leaving an older cache on disk.
     @discardableResult
-    func saveDashboard(_ value: V2DashboardArchive) -> Bool { write(value, key: "dashboard") }
-    /// Returns whether the archive was written. A refused or failed write must
-    /// leave the session dirty so a later flush can retry it.
+    func saveDashboard(_ value: V2DashboardArchive) -> Bool { write(value, key: "dashboard") == .saved }
+    /// Distinguishes an oversized payload (permanent for this content) from a
+    /// transient disk failure, so a retrying caller can back off and stop.
     @discardableResult
-    func saveSession(_ value: V2SessionArchive) -> Bool {
-        guard !removedSessions.contains(value.session.id) else { return false }
+    func saveSession(_ value: V2SessionArchive) -> V2LocalSaveOutcome {
+        guard !removedSessions.contains(value.session.id) else { return .failed }
         let key = sessionKey(value.session.id)
         // A new archive can exceed the session cap on its own; rewriting an
         // existing one cannot. Checked before the write so the trim below still
         // runs after the bytes are safely on disk.
         let isNew = !FileManager.default.fileExists(atPath: url(key).path)
         // Ensure pending writes complete before trim can delete them
-        guard write(value, key: key) else { return false }
+        let outcome = write(value, key: key)
+        guard outcome == .saved else { return outcome }
         savesSinceTrim += 1
         if isNew || savesSinceTrim >= 20 { trim(); savesSinceTrim = 0 }
-        return true
+        return .saved
     }
     func removeSession(_ id: String) { removedSessions.insert(id); try? FileManager.default.removeItem(at: url(sessionKey(id))) }
+    /// Lifts an earlier removal when the same server session is opened again
+    /// (for example after an archive/restore). Without an explicit release the
+    /// id stayed unwritable for the lifetime of this store.
+    func allowSession(_ id: String) { removedSessions.remove(id) }
     func close(removing: Bool) {
         valid = false
         if removing { try? FileManager.default.removeItem(at: directory) }
@@ -53,8 +69,9 @@ actor V2LocalStore {
         return envelope.value
     }
     @discardableResult
-    private func write<Value: Codable>(_ value: Value, key: String) -> Bool {
-        guard valid, let bytes = try? JSONEncoder().encode(Envelope(version: 1, value: value)), bytes.count <= 64 * 1024 * 1024 else { return false }
+    private func write<Value: Codable>(_ value: Value, key: String) -> V2LocalSaveOutcome {
+        guard valid, let bytes = try? JSONEncoder().encode(Envelope(version: 1, value: value)) else { return .failed }
+        guard bytes.count <= 64 * 1024 * 1024 else { return .tooLarge }
         do {
             try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
             var folder = directory; var values = URLResourceValues(); values.isExcludedFromBackup = true
@@ -64,8 +81,8 @@ actor V2LocalStore {
             #else
             try bytes.write(to: url(key), options: .atomic)
             #endif
-            return true
-        } catch { return false } // A full/unavailable disk must not prevent reading or sending.
+            return .saved
+        } catch { return .failed } // A full/unavailable disk must not prevent reading or sending.
     }
     private func trim() {
         guard let files = try? FileManager.default.contentsOfDirectory(at: directory,

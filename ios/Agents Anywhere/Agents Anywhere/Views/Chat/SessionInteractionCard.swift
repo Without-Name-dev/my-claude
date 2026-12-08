@@ -127,7 +127,7 @@ struct SessionInteractionActions: View {
                                 .disabled(isDisabled(action))
                         }
                     } label: {
-                        Label(String(localized: "更多"), appSymbol: "ellipsis")
+                        Label(String(localized: "更多"), systemImage: "ellipsis")
                             .opacity(layout.more.contains(where: item.isSending) ? 0 : 1)
                             .overlay {
                                 if layout.more.contains(where: item.isSending) { ProgressView().controlSize(.small) }
@@ -194,16 +194,13 @@ struct SessionInteractionMetrics: DynamicProperty {
     var compactHeight: CGFloat { minimumHeight + lineHeight * 2 }
 }
 
-/// Ticks once per second only while a notice can still expire. Cards without an
-/// expiry, and expired ones, render once instead of re-evaluating every second.
+/// Two frames only: the start and the expiry. A 1 Hz tick re-evaluated the
+/// whole card every second even though only the expired/not-expired state
+/// changes, which is what this clock exists to drive.
 struct NoticeExpiryClock: TimelineSchedule {
     let expiresAt: Date?
     func entries(from start: Date, mode: Mode) -> AnySequence<Date> {
         guard let expiresAt, expiresAt > start else { return AnySequence([start]) }
-        let last = expiresAt.addingTimeInterval(1)
-        return AnySequence(sequence(first: start) { previous in
-            let next = previous.addingTimeInterval(1)
-            return next <= last ? next : nil
-        })
+        return AnySequence([start, expiresAt])
     }
 }

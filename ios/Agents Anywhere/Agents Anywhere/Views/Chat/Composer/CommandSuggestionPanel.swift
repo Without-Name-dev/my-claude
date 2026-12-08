@@ -15,6 +15,9 @@ struct CommandSuggestionPanel: View {
     }
     private var query: String { slashQuery ?? "" }
     private var suggestions: [V2RuntimeCommand] { chat.commands.filter { $0.matches(query) } }
+    /// Loading must not be tied to visibility: before the first load there are
+    /// no suggestions, so the panel is hidden and its task never ran.
+    private var needsCommands: Bool { chat.canUseCommands && (forced || slashQuery != nil) }
     private var isVisible: Bool {
         guard chat.offersCommands, draft.attachments.isEmpty || forced else { return false }
         if forced { return true }
@@ -25,28 +28,35 @@ struct CommandSuggestionPanel: View {
     }
 
     var body: some View {
-        if isVisible {
-            VStack(alignment: .leading, spacing: 0) {
-                HStack {
-                    Text(String(localized: "指令")).font(.footnote.weight(.semibold)).foregroundStyle(.secondary)
-                    Spacer()
-                    Button { if forced { forced = false } else { dismissedFor = draft.text } } label: {
-                        AppSymbol("xmark", size: 13)
-                            .frame(width: 44, height: 44)
-                            .contentShape(Rectangle())
+        Group {
+            if isVisible {
+                VStack(alignment: .leading, spacing: 0) {
+                    HStack {
+                        Text(String(localized: "指令")).font(.footnote.weight(.semibold)).foregroundStyle(.secondary)
+                        Spacer()
+                        Button { if forced { forced = false } else { dismissedFor = draft.text } } label: {
+                            AppSymbol(systemName: "xmark", size: 13)
+                                .frame(width: 44, height: 44)
+                                .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                        .frame(width: 44, height: 44)
+                        .accessibilityLabel(String(localized: "关闭"))
                     }
-                    .buttonStyle(.plain)
-                    .frame(width: 44, height: 44)
-                    .accessibilityLabel(String(localized: "关闭"))
+                    .padding(.leading, 16).padding(.trailing, 0)
+                    content
                 }
-                .padding(.leading, 16).padding(.trailing, 0)
-                content
+                .padding(.bottom, 8)
+                .glassEffect(.regular, in: .rect(cornerRadius: 22))
+                .padding(.horizontal, draft.isExpanded ? ChatControlMetrics.expandedHorizontalInset : ChatControlMetrics.collapsedHorizontalInset)
+                .transition(.opacity)
             }
-            .padding(.bottom, 8)
-            .glassEffect(.regular, in: .rect(cornerRadius: 22))
-            .padding(.horizontal, draft.isExpanded ? ChatControlMetrics.expandedHorizontalInset : ChatControlMetrics.collapsedHorizontalInset)
-            .transition(.opacity)
-            .task(id: chat.canUseCommands) { await chat.loadCommands() }
+        }
+        // Runs whether or not the panel is visible: typing "/" in a fresh
+        // session has to fetch the catalog before it can show suggestions.
+        .task(id: needsCommands) {
+            guard needsCommands else { return }
+            await chat.loadCommands()
         }
     }
 

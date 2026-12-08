@@ -17,7 +17,7 @@ struct SessionTargetSheet: View {
         NavigationStack {
             List {
                 if devices.isEmpty {
-                    ContentUnavailableView(String(localized: "No devices"), appSymbol: "desktopcomputer")
+                    ContentUnavailableView(String(localized: "No devices"), systemImage: "desktopcomputer")
                 }
                 Section {
                     ForEach(devices) { device in

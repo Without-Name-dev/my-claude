@@ -60,6 +60,8 @@ struct ComposerOptionsSheet: View {
                     // Copies the transcript's scroll trace, so a jump that the
                     // code review cannot explain can be attributed to the
                     // writer that moved the offset.
+                    // Diagnostic-only affordance; never show it to users.
+                    #if DEBUG
                     Button {
                         UIPasteboard.general.string = TimelineTrace.shared.text()
                         diagnosticsCopied = true
@@ -76,6 +78,7 @@ struct ComposerOptionsSheet: View {
                     }
                     .buttonStyle(.plain)
                     .background { ComposerOptionSurface() }
+                    #endif
                 }
                 .padding(20)
             }

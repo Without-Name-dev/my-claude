@@ -11,6 +11,11 @@ struct SessionChatView: View, Equatable {
     @State private var expandedNoticeID: String?
     private let fileService: V2WorkspaceFilesService
     private let detailService: V2SessionDetailService
+    /// Whether the repository already holds cached (or placeholder) content for
+    /// this session. A local: creation is bound to its server id with a staged
+    /// placeholder, so the rebuilt page can paint that instead of a white mask.
+    private let hasCachedContentAtOpen: Bool
+    private let onRestoreArchived: (() -> Void)?
     private enum SessionSheet: Identifiable {
         case notices, details, files, preview(SessionFileReference, root: String? = nil)
         var id: String { switch self { case .notices: "notices"; case .details: "details"; case .files: "files"; case .preview(let reference, let root): "file:\(root ?? ""):\(reference.id)" } }
@@ -35,11 +40,20 @@ struct SessionChatView: View, Equatable {
     @State private var confirmsOpenOnComputer = false
     @State private var confirmsCloseTerminal = false
     @State private var hasStartedLoading = false
+    /// Opt-in only. Uploading a scroll trace reports device diagnostics; a
+    /// release build must not do that behind the person's back. The default is
+    /// deliberately off and can be enabled through defaults for support.
+    @AppStorage("agentsAnywhere.diagnostics.uploadScrollTrace") private var uploadsScrollTrace = false
+    /// A download that finishes while a sheet is already presented cannot open
+    /// another sheet. Keep the result until the current sheet closes instead of
+    /// discarding it silently.
+    @State private var deferredPreview: DeferredAttachmentPreview?
     @Environment(\.colorScheme) private var colorScheme
     @ScaledMetric(relativeTo: .body) private var bodyLineHeight: CGFloat = 22
 
+    @MainActor
     init(session: V2SessionModel, services: V2ClientServices, deviceName: String?,
-         onMenu: @escaping () -> Void) {
+         onMenu: @escaping () -> Void, onRestoreArchived: (() -> Void)? = nil) {
         _storage = StateObject(wrappedValue: StableViewModel {
             let chat = SessionChatModel(session: session, repository: services.sessionRepository, attachments: services.attachments,
                 inflight: services.attachmentInflight, files: services.workspaceFiles)
@@ -52,10 +66,55 @@ struct SessionChatView: View, Equatable {
         sessionIdentity = session
         self.deviceName = deviceName
         fileService = services.workspaceFiles; detailService = services.sessionDetail
+        hasCachedContentAtOpen = services.sessionRepository.cached(sessionId: session.id) != nil
+        self.onRestoreArchived = onRestoreArchived
         self.onMenu = onMenu
     }
     private var controls: ChatControlMetrics { .init(bodyLineHeight: bodyLineHeight) }
     private var session: V2SessionModel { model.session }
+
+    private var isArchived: Bool {
+        let meta = session.metadata
+        return meta?.archived == true || meta?.userArchived == true
+    }
+
+    /// The first notice that actually blocks sending for this session.
+    private var blockingNoticeID: String? {
+        session.notices.notices.first { $0.blocks(session.id) && !$0.isStale() }?.id
+    }
+
+    /// Why the composer cannot send, with the action that resolves it. These
+    /// used to collapse into one generic sentence that told the person nothing
+    /// about what to do next.
+    private var sendUnavailable: (reason: String, action: ComposerUnavailableAction?) {
+        if session.network.availability == .offline || session.connection == .offline {
+            return (String(localized: "手机网络已断开，草稿会保留。"),
+                ComposerUnavailableAction(title: String(localized: "重试")) {
+                    Task { await model.session.refresh() }
+                })
+        }
+        if session.metadata?.connectorStatus == .offline {
+            return (String(localized: "设备已离线，草稿会保留。"),
+                ComposerUnavailableAction(title: String(localized: "刷新")) {
+                    Task { await model.session.refresh() }
+                })
+        }
+        if isArchived {
+            var restoreAction: ComposerUnavailableAction?
+            if let restore = onRestoreArchived {
+                restoreAction = ComposerUnavailableAction(title: String(localized: "恢复会话")) { restore() }
+            }
+            return (String(localized: "会话已归档，草稿会保留。"), restoreAction)
+        }
+        if let noticeID = blockingNoticeID {
+            return (String(localized: "请先处理待确认事项，草稿会保留。"),
+                ComposerUnavailableAction(title: String(localized: "查看")) {
+                    expandedNoticeID = noticeID
+                    sheet = .notices
+                })
+        }
+        return (String(localized: "会话暂时无法发送，草稿会保留。"), nil)
+    }
     /// Identities of the cards the interaction dock shows. Safe-area insets can
     /// only be animated from the container that owns them.
     private var interactionNoticeIDs: [String] {
@@ -69,7 +128,11 @@ struct SessionChatView: View, Equatable {
     var body: some View {
         GeometryReader { geometry in
             Group {
-                if hasStartedLoading {
+                // A session that already has cached/placeholder content paints
+                // that immediately. In particular the local: -> real id switch
+                // after creating a session used to rebuild this page behind a
+                // white spinner even though the staged message was ready.
+                if hasStartedLoading || hasCachedContentAtOpen {
                     ChatTimelineView(model: model,
                         onAttachment: openAttachment, onFile: openFile)
                 } else {
@@ -84,7 +147,11 @@ struct SessionChatView: View, Equatable {
                         }.allowsHitTesting(false)
                     }
                 }
-                .overlay { if !model.isOpeningReady { openingMask } }
+                .overlay {
+                    if !model.isOpeningReady && !(hasCachedContentAtOpen && model.openingError == nil) {
+                        openingMask
+                    }
+                }
                 .animation(reduceMotion ? nil : .easeOut(duration: 0.2), value: model.isOpeningReady)
                 .overlay(alignment: .bottom) {
                     // A tap on an attachment used to look dead until the whole
@@ -98,7 +165,10 @@ struct SessionChatView: View, Equatable {
                                 if let fileID = downloadingFileID { model.cancelDownload(fileID) }
                                 cancelPreviewDownload()
                             } label: {
-                                AppSymbol("xmark", size: 12).frame(width: 36, height: 36).contentShape(Rectangle())
+                                AppSymbol(systemName: "xmark", size: 12)
+                                    .frame(width: 36, height: 36)
+                                    .padding(4)
+                                    .contentShape(Rectangle())
                             }
                             .buttonStyle(.plain)
                             .accessibilityLabel(String(localized: "取消加载附件"))
@@ -112,6 +182,20 @@ struct SessionChatView: View, Equatable {
                 .animation(reduceMotion ? nil : .smooth(duration: 0.2), value: isDownloading)
                 .safeAreaInset(edge: .bottom, spacing: 0) {
                     VStack(spacing: 0) {
+                        // The failed send sits directly above the composer,
+                        // against the last bubble, instead of in the header.
+                        ChatInlineSendFailureHost(store: toasts,
+                            isRetrying: session.isLoading || model.dispatchingSend,
+                            onRetry: {
+                                // Re-send only a definitely rejected write, and
+                                // only through the normal send path; never a
+                                // silent replay of an uncertain outcome.
+                                if session.prepareFailedSendRetry() == .resend {
+                                    await model.send(session.draft)
+                                } else {
+                                    await session.refresh()
+                                }
+                            })
                         SessionInteractionDock(chat: model,
                             onShowAll: { expandedNoticeID = $0; sheet = .notices })
                         ChatComposerDock(draft: session.composer, settings: model.settings,
@@ -120,14 +204,14 @@ struct SessionChatView: View, Equatable {
                             // re-measure the editor cap mid-keyboard and resize
                             // the composer a second time during the animation.
                             maximumEditorHeight: 160, controls: controls,
-                            canSend: session.canSend && !model.dispatchingSend, canAttach: model.canAttach,
+                            canSend: session.canSend && !model.dispatchingSend && !isArchived,
+                            canAttach: model.canAttach,
                             canSelectModel: session.runtime.allows("catalog.model"),
                             canSelectPermission: session.runtime.allows("catalog.permission"),
                             isStreaming: model.isRunning, canStop: session.runtime.allows("session.interrupt"),
                             isBusy: model.isWorking || !model.isOpeningReady,
-                            sendUnavailableReason: session.notices.notices.contains { $0.blocks(session.id) && !$0.isStale() }
-                                ? String(localized: "请先处理待确认事项，草稿会保留。")
-                                : String(localized: "会话暂时无法发送，草稿会保留。"),
+                            sendUnavailableReason: sendUnavailable.reason,
+                            unavailableAction: sendUnavailable.action,
                             placeholder: String(localized: "询问 Agents"),
                             isLoadingSettings: model.isLoadingSettings,
                             settingsError: model.settingsError, sessionChat: model,
@@ -147,10 +231,12 @@ struct SessionChatView: View, Equatable {
                     VStack(alignment: .leading, spacing: 4) {
                         // Metadata can arrive after history. Transient controls
                         // float below the header instead of resizing its inset.
+                        // A failed send is rendered above the composer instead.
                         ChatErrorToasts(store: toasts, isRetrying: session.isLoading,
                             onRetry: { _ in await session.refresh() },
                             onOpenOnComputer: { _ in _ = await model.openOnComputer() },
-                            isOpeningOnComputer: model.isOpeningOnComputer)
+                            isOpeningOnComputer: model.isOpeningOnComputer,
+                            excludingSources: ["send"])
                         if let success = model.commandSuccess {
                             CommandSuccessToast(feedback: success) { model.commandSuccess = nil }
                                 .frame(maxWidth: .infinity, alignment: .center)
@@ -190,7 +276,7 @@ struct SessionChatView: View, Equatable {
                         .disabled(!model.canCloseTerminal)
                     Button(String(localized: "会话详情与导出"), systemImage: "info.circle") { sheet = .details }
                     Button(String(localized: "复制会话 ID"), systemImage: "number") { CopyAction.copy(session.id) }
-                } label: { AppSymbol("ellipsis") }
+                } label: { AppSymbol(systemName: "ellipsis") }
                 .accessibilityLabel(String(localized: "会话菜单"))
             }
         }
@@ -253,7 +339,13 @@ struct SessionChatView: View, Equatable {
         }
         .environment(\.openURL, OpenURLAction { url in
             if let reference = SessionFileReference.reference(from: url) {
-                if session.isValid { sheet = .preview(reference) }
+                guard session.isValid else {
+                    // A link from a closed/expired conversation used to be
+                    // swallowed, so the tap looked dead.
+                    model.error = String(localized: "会话已结束，无法打开这个文件。")
+                    return .handled
+                }
+                sheet = .preview(reference)
                 return .handled
             }
             return ["https", "http", "mailto"].contains(url.scheme?.lowercased() ?? "") ? .systemAction : .discarded
@@ -263,20 +355,48 @@ struct SessionChatView: View, Equatable {
             ChatImagePreview(image: item.image)
         }
         .onChange(of: previewURL) { _, url in if url == nil { cleanPreview() } }
+        .task(id: sheet == nil) {
+            // Present a download that finished while another sheet was open.
+            // Wait for that sheet's dismissal to finish first; presenting in
+            // the same turn is ignored by UIKit.
+            guard sheet == nil, let deferred = deferredPreview else { return }
+            do { try await Task.sleep(for: .milliseconds(350)) } catch { return }
+            guard !Task.isCancelled, sheet == nil, deferredPreview != nil else { return }
+            deferredPreview = nil
+            switch deferred {
+            case .image(let item):
+                previewImage = item
+            case .file(let url, let directory):
+                cleanPreview()
+                previewDirectory = directory
+                previewURL = url
+            }
+        }
         .onDisappear {
             // A download that outlived the page wrote a temp directory that
             // nothing would ever remove.
             cancelPreviewDownload()
+            discardDeferredPreview()
             if previewURL == nil { cleanPreview() }
         }
         .onChange(of: session.failure, initial: true) { _, failure in
-            toasts.update(source: "session", failure: failure, canRetry: failure?.kind != .authentication)
+            // The send channel owns a matching failure so it renders once, in
+            // the inline bar above the composer. Publishing it here as well
+            // used to be swallowed by the store's same-text dedupe, which could
+            // hide the inline "retry" entirely.
+            let ownedBySend = failure != nil && failure == session.actionFailure
+            toasts.update(source: "session", failure: ownedBySend ? nil : failure,
+                canRetry: failure?.kind != .authentication)
         }
         // Send failures are held separately: the repository emit that follows
         // a send publishes no error, which erased the session failure before
         // the toast rendered. A failed send must not look like nothing happened.
         .onChange(of: session.actionFailure, initial: true) { _, failure in
-            toasts.update(source: "send", failure: failure, canRetry: true)
+            // The title bypasses the store's same-text dedupe. That guard is
+            // what silently swallowed this channel when `session.failure`
+            // carried the identical message, leaving no inline retry at all.
+            toasts.update(source: "send", failure: failure,
+                title: failure == nil ? nil : String(localized: "发送失败"), canRetry: true)
         }
         .onChange(of: model.error, initial: true) { _, message in
             toasts.update(source: "operation", failure: message.map { V2ClientFailure(kind: .rejected, message: $0) })
@@ -293,12 +413,20 @@ struct SessionChatView: View, Equatable {
             toasts.update(source: "command", failure: feedback.map { V2ClientFailure(kind: .rejected, message: $0.message ?? "") }, title: feedback?.title)
         }
         .onChange(of: model.openingError, initial: true) { _, message in
+            // A snapshot that arrives after a failed open makes the transcript
+            // readable; a stale "could not open" toast must not sit over it.
+            guard !model.timeline.hasPresentedSnapshot else { return }
             toasts.update(source: "opening", failure: message.map { V2ClientFailure(kind: .unavailable, message: $0) })
         }
-        // A scroll trace goes to the server every 20 seconds, so a reported
-        // jump can be read back without asking the person to copy anything.
-        // Only new events are sent; failures are ignored.
-        .task(id: session.id) {
+        .onChange(of: model.timeline.hasPresentedSnapshot) { _, presented in
+            if presented { toasts.update(source: "opening", failure: nil) }
+        }
+        // An opt-in scroll trace lets a reported jump be read back without
+        // asking the person to copy anything. It is off by default because it
+        // reports device diagnostics; only new events are sent and failures
+        // are counted in the repository instead of vanishing.
+        .task(id: "\(session.id):\(uploadsScrollTrace)") {
+            guard uploadsScrollTrace else { return }
             var cursor = 0
             while !Task.isCancelled {
                 do { try await Task.sleep(for: .seconds(20)) } catch { return }
@@ -387,24 +515,44 @@ struct SessionChatView: View, Equatable {
         downloadTask = Task { @MainActor in
             defer {
                 // A newer tap owns the state now; do not clear its indicator.
+                // The download failure toast is deliberately left alone here:
+                // clearing it in this defer erased it in the same turn it was
+                // written, so a failed tap showed the spinner disappear and
+                // nothing else. It is cleared when a new download starts or
+                // when one succeeds.
                 if downloadID == requestID {
                     downloadTimeoutTask?.cancel()
                     downloadTimeoutTask = nil
                     isDownloading = false
                     downloadingFileID = nil
                     downloadID = nil
-                    toasts.update(source: "download", failure: nil)
                 }
             }
             do {
                 // The separate timeout can end the visible wait even when a
                 // shared thumbnail download is slow to respond to cancellation.
                 let data = try await model.download(fileID)
-                guard !Task.isCancelled, downloadID == requestID, session.isValid, sheet == nil else { return }
-                if file.isImage, let image = UIImage(data: data) {
-                    session.attachmentPreviews.cacheOriginal(data, for: file)
-                    previewImage = ImagePreviewItem(image: image)
-                    return
+                guard !Task.isCancelled, downloadID == requestID, session.isValid else { return }
+                toasts.update(source: "download", failure: nil)
+                if file.isImage {
+                    // A 25 MiB image can stall the main thread while UIImage
+                    // inflates it; decode off-main and only publish the result.
+                    let decoded = await Task.detached(priority: .userInitiated) { UIImage(data: data) }.value
+                    guard !Task.isCancelled, downloadID == requestID, session.isValid else { return }
+                    if let image = decoded {
+                        session.attachmentPreviews.cacheOriginal(data, for: file)
+                        let item = ImagePreviewItem(image: image)
+                        // Another sheet may own the presentation right now. Queue
+                        // the preview for when it closes instead of dropping it.
+                        if sheet == nil {
+                            previewImage = item
+                        } else {
+                            discardDeferredPreview()
+                            deferredPreview = .image(item)
+                        }
+                        return
+                    }
+                    // Decode failed: fall through and offer the raw file instead.
                 }
                 cleanPreview()
                 let directory = FileManager.default.temporaryDirectory.appendingPathComponent("aa-preview-\(UUID().uuidString)", isDirectory: true)
@@ -413,7 +561,12 @@ struct SessionChatView: View, Equatable {
                 let url = directory.appendingPathComponent(safeName)
                 try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
                 try data.write(to: url, options: [.atomic, .completeFileProtection])
-                previewDirectory = directory; previewURL = url
+                if sheet == nil {
+                    previewDirectory = directory; previewURL = url
+                } else {
+                    discardDeferredPreview()
+                    deferredPreview = .file(url: url, directory: directory)
+                }
             } catch is CancellationError {
                 // Replaced by a newer tap; its own task owns the state now.
             } catch let error as URLError where error.code == .cancelled {
@@ -423,8 +576,10 @@ struct SessionChatView: View, Equatable {
                 model.error = String(localized: "附件加载超时，请稍后重试。")
             } catch {
                 guard !Task.isCancelled, downloadID == requestID else { return }
-                toasts.update(source: "download", failure: nil)
-                model.error = error.localizedDescription
+                model.error = nil
+                toasts.update(source: "download",
+                    failure: V2ClientFailure(kind: .rejected, message: error.localizedDescription),
+                    title: String(localized: "附件加载失败"))
             }
         }
     }
@@ -442,6 +597,21 @@ struct SessionChatView: View, Equatable {
         downloadingFileID = nil
         isDownloading = false
     }
+
+    /// Removes a queued preview and its temp directory. A newer tap or leaving
+    /// the page must not strand files or present stale content later.
+    private func discardDeferredPreview() {
+        if case let .file(_, directory)? = deferredPreview {
+            try? FileManager.default.removeItem(at: directory)
+        }
+        deferredPreview = nil
+    }
+}
+
+/// A downloaded attachment waiting for the currently presented sheet to close.
+private enum DeferredAttachmentPreview {
+    case image(ImagePreviewItem)
+    case file(url: URL, directory: URL)
 }
 
 /// Command success is transient, like the Web/Desktop toast; failures use the
@@ -502,7 +672,7 @@ private struct ChatImagePreview: View {
                 HStack {
                     Spacer()
                     Button { dismiss() } label: {
-                        AppSymbol("xmark", size: 16)
+                        AppSymbol(systemName: "xmark", size: 16)
                             .foregroundStyle(.white)
                             .frame(width: 40, height: 40)
                             .background(.black.opacity(0.45), in: .circle)

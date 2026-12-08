@@ -12,19 +12,46 @@ final class AppState {
         case signedIn
     }
 
+    /// Which credential backs the signed-in session. OAuth sessions keep the
+    /// legacy Bearer token; account sessions use the HttpOnly cookie jar
+    /// established by `/web/auth/login` and attach no Authorization header.
+    enum AuthMode: String {
+        case oauth
+        case account
+    }
+
     private(set) var route: Route = .loading
     private(set) var serverURL: URL?
+    private(set) var authMode: AuthMode = .oauth
+    private(set) var accountUsername: String?
     private(set) var me: AuthMe? {
         didSet {
             guard me != oldValue else { return }
             accountAvatarSource = AccountAvatarImageSource.parse(me?.avatar)
-            if !isRestoringProfile, let me, let serverURL, let token = accessToken() {
-                restoration.save(profile: me, server: serverURL, token: token)
+            if !isRestoringProfile, let me, let serverURL {
+                if authMode == .account {
+                    // A stale Keychain token must not label the account
+                    // profile; the account fingerprint is the username.
+                    restoration.save(profile: me, server: serverURL, token: accountCredentialFingerprint)
+                } else if let token = accessToken(), !token.isEmpty {
+                    restoration.save(profile: me, server: serverURL, token: token)
+                }
             }
         }
     }
     var chatSelection = ChatShellSelection.newSession {
-        didSet { if let scope = cachedServices?.scope, scope.accountID == me?.userId { restoration.save(selection: chatSelection, in: scope) } }
+        didSet {
+            guard let scope = cachedServices?.scope, scope.accountID == me?.userId else { return }
+            restoration.save(selection: persistableSelection(chatSelection), in: scope)
+        }
+    }
+    /// `local:` ids are process-scoped placeholders. Persisting one — or
+    /// restoring it on a cold launch — opens a session the server never
+    /// created, which ends in a 404 error overlay. Store the new-session
+    /// composer instead.
+    private func persistableSelection(_ selection: ChatShellSelection) -> ChatShellSelection {
+        if case .session(let id) = selection, id.hasPrefix("local:") { return .newSession }
+        return selection
     }
     private(set) var restoreConnectionError: String?
     private(set) var accountAvatarSource: AccountAvatarImageSource?
@@ -54,6 +81,8 @@ final class AppState {
     @ObservationIgnored private var accountSyncID = UUID()
     @ObservationIgnored private var authenticationEpoch = UUID()
     @ObservationIgnored private let serverDefaultsKey = "agentsAnywhere.serverURL"
+    @ObservationIgnored private let authModeDefaultsKey = "agentsAnywhere.authMode"
+    @ObservationIgnored private let accountUsernameDefaultsKey = "agentsAnywhere.accountUsername"
     @ObservationIgnored private let tokenAccount = "accessToken"
     @ObservationIgnored private let dashboardClientId = "ios-dashboard-\(UUID().uuidString)"
     @ObservationIgnored private var lastDashboardRefreshAt: Date?
@@ -61,6 +90,10 @@ final class AppState {
     @ObservationIgnored private var dashboardUpdatesID = UUID()
     @ObservationIgnored private var cachedServices: V2ClientServices?
     @ObservationIgnored private var cachedServicesTokenProvider: MutableAuthTokenProvider?
+    /// Whether the cached service graph authenticates with the account
+    /// cookie. Reusing a Bearer graph for an account session (or vice versa)
+    /// across a mode change would silently send the wrong credential.
+    @ObservationIgnored private var cachedServicesUsesAccountCookie = false
     /// Keychain is the durable source; view bodies and task identities read
     /// this copy instead of performing a Security framework round trip each time.
     @ObservationIgnored private var cachedToken: String?
@@ -77,7 +110,13 @@ final class AppState {
         return APIClient(serverURL: serverURL)
     }
 
-    var isServerConnected: Bool { cachedServices?.dashboardRepository.canWrite == true }
+    /// Status copy still needs a confirmed snapshot: a reachable path with a
+    /// stale dashboard is not proof the server answered. Writes use `canWrite`
+    /// instead, which deliberately ignores freshness.
+    var isServerConnected: Bool {
+        guard let repository = cachedServices?.dashboardRepository else { return false }
+        return repository.canWrite && repository.isFresh
+    }
 
     func accessToken() -> String? {
         if let cachedToken { return cachedToken }
@@ -86,11 +125,25 @@ final class AppState {
         return token
     }
 
+    /// The account session has no bearer token to fingerprint the cached
+    /// profile with. Server + username is the stable, non-secret identity the
+    /// account APIs use, so a profile cached for one username is never shown
+    /// to another.
+    private var accountCredentialFingerprint: String {
+        "account-session:" + (UserDefaults.standard.string(forKey: accountUsernameDefaultsKey) ?? "unknown")
+    }
+
     func restoreSession() async {
         let epoch = authenticationEpoch
+        authMode = UserDefaults.standard.string(forKey: authModeDefaultsKey)
+            .flatMap(AuthMode.init(rawValue:)) ?? .oauth
         guard let serverValue = UserDefaults.standard.string(forKey: serverDefaultsKey),
               let url = URL(string: serverValue) else {
             route = .signedOut; return
+        }
+        if authMode == .account {
+            await restoreAccountSession(serverURL: url, epoch: epoch)
+            return
         }
         // Read the credential directly, not through accessToken(), so a
         // keychain that is locked or temporarily inaccessible is reported as
@@ -114,11 +167,14 @@ final class AppState {
         }
         cachedToken = token
         serverURL = url
+        // OAuth mode is exclusive: a leftover account cookie must not become
+        // a fallback identity when the bearer is rejected.
+        APIClient.clearAccountCookies(for: url)
         if let profile = restoration.profile(server: url, token: token) {
             isRestoringProfile = true
             me = profile
             isRestoringProfile = false
-            chatSelection = restoration.selection(in: .init(serverURL: url, accountID: profile.userId))
+            chatSelection = persistableSelection(restoration.selection(in: .init(serverURL: url, accountID: profile.userId)))
             if let services = makeV2Services() { await services.restoreCache(selection: chatSelection) }
         }
         guard epoch == authenticationEpoch else { return }
@@ -129,13 +185,49 @@ final class AppState {
         beginAccountSynchronization()
     }
 
+    /// Cold-launch restore for an account session. There is no bearer token:
+    /// the HttpOnly cookie in the shared jar is the credential, and
+    /// `/web/auth/me` confirms it before any cached content is trusted for
+    /// writes. A missing cookie means the session cannot be restored; a
+    /// network failure keeps the cached profile and surfaces the offline
+    /// banner instead of signing out.
+    private func restoreAccountSession(serverURL url: URL, epoch: UUID) async {
+        accountUsername = UserDefaults.standard.string(forKey: accountUsernameDefaultsKey)
+        guard APIClient.hasAccountCookie(for: url) else {
+            discardAccountSessionDefaults()
+            route = .signedOut
+            return
+        }
+        serverURL = url
+        if let profile = restoration.profile(server: url, token: accountCredentialFingerprint) {
+            isRestoringProfile = true
+            me = profile
+            isRestoringProfile = false
+            chatSelection = persistableSelection(restoration.selection(in: .init(serverURL: url, accountID: profile.userId)))
+            if let services = makeV2Services() { await services.restoreCache(selection: chatSelection) }
+        }
+        guard epoch == authenticationEpoch else { return }
+        route = .signedIn
+        startDashboardUpdates()
+        beginAccountSynchronization()
+    }
+
+    private func discardAccountSessionDefaults() {
+        UserDefaults.standard.removeObject(forKey: authModeDefaultsKey)
+        UserDefaults.standard.removeObject(forKey: accountUsernameDefaultsKey)
+        authMode = .oauth
+        accountUsername = nil
+    }
+
     func retryServerConnection() async {
         beginAccountSynchronization(force: true)
         await accountSyncTask?.value
     }
 
     private func beginAccountSynchronization(force: Bool = false) {
-        guard !isInBackground, route == .signedIn, let serverURL, let token = accessToken(), !token.isEmpty else { return }
+        guard !isInBackground, route == .signedIn, let serverURL else { return }
+        let token = accessToken()
+        guard authMode == .account || (token?.isEmpty == false) else { return }
         if accountSyncTask != nil && !force { return }
         accountSyncTask?.cancel()
         let id = UUID(); accountSyncID = id
@@ -149,11 +241,22 @@ final class AppState {
             var attempt = 0
             while !Task.isCancelled, authenticationEpoch == epoch, !isInBackground {
                 do {
-                    let profile = try await APIClient(serverURL: serverURL).me(token: token)
+                    let profile: AuthMe
+                    if authMode == .account {
+                        let account = try await APIClient(serverURL: serverURL).accountMe()
+                        if accountUsername != account.username {
+                            accountUsername = account.username
+                            UserDefaults.standard.set(account.username, forKey: accountUsernameDefaultsKey)
+                        }
+                        profile = account.authMe
+                    } else {
+                        guard let token else { return }
+                        profile = try await APIClient(serverURL: serverURL).me(token: token)
+                    }
                     guard !Task.isCancelled, authenticationEpoch == epoch, accountSyncID == id else { return }
                     let accountChanged = me?.userId != profile.userId
                     if accountChanged {
-                        chatSelection = restoration.selection(in: .init(serverURL: serverURL, accountID: profile.userId))
+                        chatSelection = persistableSelection(restoration.selection(in: .init(serverURL: serverURL, accountID: profile.userId)))
                     }
                     me = profile
                     if accountChanged, let services = makeV2Services() { await services.restoreCache(selection: chatSelection) }
@@ -165,7 +268,7 @@ final class AppState {
                 } catch {
                     guard !Task.isCancelled, authenticationEpoch == epoch, accountSyncID == id else { return }
                     if isAuthenticationFailure(error) {
-                        signOut(); authError = error.localizedDescription; return
+                        handleSessionExpired(error); return
                     }
                     restoreConnectionError = error.localizedDescription
                     // A transport failure retains the profile, route and cache.
@@ -200,6 +303,78 @@ final class AppState {
             authError = error.localizedDescription
             return nil
         }
+    }
+
+    /// Username/password sign-in against the Web account API. The login
+    /// response only sets the HttpOnly cookie; `/web/auth/me` must confirm it
+    /// before anything is persisted, so a cookie the server immediately
+    /// rejects never becomes a saved session.
+    ///
+    /// Errors are rethrown to the form so it can show the lock countdown or
+    /// credential message; network failures stay `URLError`s and callers must
+    /// not treat them as an expired session.
+    @discardableResult
+    func signInWithAccount(serverURL: URL, username: String, password: String) async throws -> AccountUser {
+        authError = nil
+        authNeedsLocalNetworkSettings = false
+        isWorking = true
+        defer { isWorking = false }
+
+        let normalized = serverURL.normalizedServerURL()
+        try await LocalNetworkAccess.prepare(for: normalized)
+        try Task.checkCancellation()
+
+        let client = APIClient(serverURL: normalized)
+        do {
+            // A fresh sign-in must never inherit an older account's cookie;
+            // the identity check below then compares against a clean jar.
+            APIClient.clearAccountCookies(for: normalized)
+            let signedIn = try await client.accountLogin(username: username, password: password)
+            let account = try await client.accountMe()
+            try Task.checkCancellation()
+            // `/web/auth/me` is the authority. If it resolves to a different
+            // user than the login response, the cookie jar held a stale
+            // session that login did not replace; never keep that identity.
+            guard account.id == signedIn.id else {
+                APIClient.clearAccountCookies(for: normalized)
+                throw AccountSignInError.sessionIdentityMismatch
+            }
+            // The iOS client has no forced password-change screen. Refusing
+            // the session is safer than letting a temporary password drive a
+            // signed-in app the server will keep restricting.
+            guard !account.needsPasswordChange else {
+                APIClient.clearAccountCookies(for: normalized)
+                throw AccountSignInError.mustChangePassword
+            }
+            saveAccountSession(serverURL: normalized, username: account.username)
+            self.serverURL = normalized
+            me = account.authMe
+            route = .signedIn
+            await refreshDashboard()
+            startDashboardUpdates()
+            return account
+        } catch {
+            if Task.isCancelled { throw CancellationError() }
+            if let failure = error as? AccountAuthError, failure.isSessionExpired {
+                APIClient.clearAccountCookies(for: normalized)
+            }
+            throw error
+        }
+    }
+
+    private func saveAccountSession(serverURL: URL, username: String) {
+        // The account session never uses the legacy bearer. Delete it so a
+        // stale OAuth token cannot authenticate as the previous identity.
+        try? keychain.delete(account: tokenAccount)
+        cachedToken = nil
+        UserDefaults.standard.set(serverURL.absoluteString, forKey: serverDefaultsKey)
+        UserDefaults.standard.set(AuthMode.account.rawValue, forKey: authModeDefaultsKey)
+        UserDefaults.standard.set(username, forKey: accountUsernameDefaultsKey)
+        authMode = .account
+        accountUsername = username
+        authenticationEpoch = UUID(); accountSyncID = UUID()
+        accountSyncTask?.cancel(); accountSyncTask = nil; isRetryingServerConnection = false
+        restoreConnectionError = nil
     }
 
     func login(serverURL: URL, email: String, password: String) async {
@@ -366,7 +541,12 @@ final class AppState {
         if connectorsError != repository.error { connectorsError = repository.error }
         if sessionsError != repository.error { sessionsError = repository.error }
         services.sessionReads.setActive(!isInBackground)
-        services.sessionReads.updateConnectivity(repository.isFresh ? services.connectivity.status : .init(availability: .offline))
+        // Dashboard staleness is not an offline device. Passing a synthetic
+        // offline status here stopped read receipts — and made every write
+        // path that shares this projection believe the server was unreachable
+        // — until a snapshot happened to arrive. Read receipts only need the
+        // real path state (and they are retried when it recovers).
+        services.sessionReads.updateConnectivity(services.connectivity.status)
         services.sessionRepository.applyMetadata(sessions)
         services.updateAgentConnections()
         if repository.hasLoaded {
@@ -481,18 +661,29 @@ final class AppState {
     func refreshAccount() async -> Bool {
         guard !isAccountWorking else { return false }
         accountError = nil
-        guard let services = makeV2Services() else {
-            accountError = String(localized: "The signed-in server is unavailable.")
-            return false
-        }
         isAccountWorking = true
         defer { isAccountWorking = false }
         do {
+            if authMode == .account, let serverURL {
+                let account = try await APIClient(serverURL: serverURL).accountMe()
+                accountUsername = account.username
+                UserDefaults.standard.set(account.username, forKey: accountUsernameDefaultsKey)
+                me = account.authMe
+                return true
+            }
+            guard let services = makeV2Services() else {
+                accountError = String(localized: "The signed-in server is unavailable.")
+                return false
+            }
             let profile = try await services.account.profile()
             guard cachedServices === services else { return false }
             me = profile
             return true
         } catch {
+            if isAuthenticationFailure(error) {
+                handleSessionExpired(error)
+                return false
+            }
             accountError = error.localizedDescription
             return false
         }
@@ -711,6 +902,19 @@ final class AppState {
         }
     }
 
+    /// Signs out through the server first (account sessions only) so the
+    /// session is revoked rather than left to expire, then clears every local
+    /// credential and cached page. A failed request must never trap the person
+    /// in a signed-in shell.
+    func signOutAndLogout() async {
+        isAccountWorking = true
+        defer { isAccountWorking = false }
+        if authMode == .account, let serverURL {
+            await APIClient(serverURL: serverURL).logout()
+        }
+        signOut()
+    }
+
     /// Deletes the persisted access token before clearing all authenticated in-memory state.
     func signOutAndDeleteCredentials(showSignedOutRoute: Bool = true) throws {
         dashboardUpdatesTask?.cancel()
@@ -722,6 +926,10 @@ final class AppState {
         do { try keychain.delete(account: tokenAccount) }
         catch { deletionError = error }
         cachedToken = nil
+        // Account sessions hold no Keychain item; the HttpOnly cookie is the
+        // credential and must not survive sign-out or a 401 teardown.
+        if let serverURL { APIClient.clearAccountCookies(for: serverURL) }
+        discardAccountSessionDefaults()
         authenticationEpoch = UUID(); accountSyncID = UUID()
         accountSyncTask?.cancel(); accountSyncTask = nil; isRetryingServerConnection = false
         restoration.clear(scope: cachedServices?.scope)
@@ -729,6 +937,7 @@ final class AppState {
         cachedServices = nil
         cachedServicesTokenProvider?.update(nil)
         cachedServicesTokenProvider = nil
+        cachedServicesUsesAccountCookie = false
         chatSelection = .newSession; restoreConnectionError = nil
         visibleSessionID = nil
         me = nil
@@ -793,11 +1002,10 @@ final class AppState {
                 guard cachedServices === services else { return }
                 dashboardError = failure.message
                 if isAuthenticationFailure(error) {
-                    // The bearer expired or was revoked elsewhere. The socket
+                    // The session expired or was revoked elsewhere. The socket
                     // used to just stop, leaving a UI that still looked
                     // connected but could not send anything.
-                    signOut()
-                    authError = error.localizedDescription
+                    handleSessionExpired(error)
                     return
                 }
                 // Any other failure is retried with backoff. Returning here
@@ -818,8 +1026,26 @@ final class AppState {
     }
 
     private func isAuthenticationFailure(_ error: Error) -> Bool {
-        guard case let APIClientError.server(status, _) = error else { return false }
-        return status == 401 || status == 403
+        if case let APIClientError.server(status, _) = error { return status == 401 }
+        // The Web account API throws a typed error; a 401 there means the
+        // HttpOnly session expired or was revoked. Network failures stay
+        // URLErrors and must keep the cached session for offline use.
+        if let account = error as? AccountAuthError { return account.isSessionExpired }
+        // V2 endpoints answer through HTTPError, not APIClientError. Mapping
+        // through V2ClientFailure keeps both transports on one 401-only rule;
+        // 403 is an authorization decision and never signs the account out.
+        return V2ClientFailure(error).kind == .authentication
+    }
+
+    /// Clears local credentials and returns to the login screen. Account
+    /// sessions get a stable expired-session message; OAuth keeps the server's
+    /// description. Network failures never reach here.
+    private func handleSessionExpired(_ error: Error) {
+        let wasAccountSession = authMode == .account
+        signOut()
+        authError = wasAccountSession
+            ? String(localized: "登录已过期，请重新登录。")
+            : error.localizedDescription
     }
 
     var sessionRepository: V2SessionRepository? { makeV2Services()?.sessionRepository }
@@ -853,15 +1079,21 @@ final class AppState {
     private func makeV2Services() -> V2ClientServices? {
         guard
             let serverURL,
-            let accountID = me?.userId,
-            let token = accessToken(),
-            !token.isEmpty
+            let accountID = me?.userId
         else {
             return nil
         }
+        let token = accessToken()
+        let isAccountSession = authMode == .account
+        guard isAccountSession || (token?.isEmpty == false) else {
+            return nil
+        }
         let scope = V2ClientScope(serverURL: serverURL, accountID: accountID)
-        if let cachedServices, cachedServices.scope == scope, let provider = cachedServicesTokenProvider {
-            provider.update(token)
+        if let cachedServices, cachedServices.scope == scope,
+           cachedServicesUsesAccountCookie == isAccountSession {
+            if let provider = cachedServicesTokenProvider {
+                provider.update(token)
+            }
             return cachedServices
         }
         dashboardUpdatesTask?.cancel()
@@ -869,14 +1101,33 @@ final class AppState {
         isDashboardLoading = false
         cachedServicesTokenProvider?.update(nil)
         cachedServices?.shutdown()
-        let tokenProvider = MutableAuthTokenProvider(token: token)
+        let tokenProvider: any AuthTokenProvider
+        if isAccountSession {
+            // Cookies authenticate the request; no Authorization header is
+            // attached, and no Keychain token exists to update.
+            tokenProvider = AccountCookieAuthTokenProvider()
+            cachedServicesTokenProvider = nil
+        } else {
+            guard let token, !token.isEmpty else { return nil }
+            let mutableProvider = MutableAuthTokenProvider(token: token)
+            tokenProvider = mutableProvider
+            cachedServicesTokenProvider = mutableProvider
+        }
         let api = V2APIClient(
             serverURL: serverURL,
             tokenProvider: tokenProvider
         )
         let services = V2ClientServices(api: api, accountID: accountID)
         cachedServices = services
-        cachedServicesTokenProvider = tokenProvider
+        cachedServicesUsesAccountCookie = isAccountSession
+        // The unified stream has no request the person can retry: a 401 on
+        // the socket means this credential is gone. Sign out instead of
+        // leaving a page that still looks connected but can never receive
+        // another frame. A 403 keeps the session and is shown in place.
+        services.streamCoordinator.onAuthenticationFailure = { [weak self, weak services] error in
+            guard let self, let services, self.cachedServices === services else { return }
+            self.handleSessionExpired(error)
+        }
         services.dashboardRepository.reconcile = { [weak services] in services?.sessionReads.ingest($0) ?? $0 }
         services.dashboardRepository.onChange = { [weak self, weak services] in
             guard let services else { return }
@@ -930,6 +1181,13 @@ final class AppState {
         // the existing session. Commit in-memory/defaults changes only on success.
         try keychain.saveString(token, account: tokenAccount)
         cachedToken = token
+        // An OAuth login must not inherit an old account cookie: the server
+        // would fall back to it whenever the Bearer token is rejected.
+        APIClient.clearAccountCookies(for: serverURL)
+        UserDefaults.standard.set(AuthMode.oauth.rawValue, forKey: authModeDefaultsKey)
+        UserDefaults.standard.removeObject(forKey: accountUsernameDefaultsKey)
+        authMode = .oauth
+        accountUsername = nil
         // A re-login with an unchanged profile must still bind the saved profile
         // to the new credential fingerprint, since `me` will not change.
         if let me { restoration.save(profile: me, server: serverURL, token: token) }

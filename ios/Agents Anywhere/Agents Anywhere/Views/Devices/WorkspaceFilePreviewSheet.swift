@@ -14,6 +14,9 @@ struct WorkspaceFilePreviewSheet: View {
     @State private var error: String?
     @State private var loading = true
     @State private var attempt = 0
+    /// The attempt whose entry token produced the current `url`. Connectivity
+    /// recovery must not count as a reload.
+    @State private var loadedAttempt = 0
     @State private var downloadedFile: WorkspaceDownloadedFile?
     @State private var isDownloading = false
     @State private var browserRequest = 0
@@ -21,6 +24,7 @@ struct WorkspaceFilePreviewSheet: View {
     @State private var toasts = ChatToastStore()
     @Environment(\.dismiss) private var dismiss
     @Environment(\.openURL) private var openURL
+    @Environment(\.colorScheme) private var colorScheme
     private var name: String { (path.replacingOccurrences(of: "\\", with: "/") as NSString).lastPathComponent }
     private var canRead: Bool {
         guard let session else { return true }
@@ -40,11 +44,12 @@ struct WorkspaceFilePreviewSheet: View {
                     ContentUnavailableView {
                         Label(String(localized: "无法预览文件"), appSymbol: "doc.badge.ellipsis")
                     } description: { Text(error) } actions: { Button(String(localized: "重试")) { attempt += 1 }.disabled(!canRead) }
-                    .background(Color(uiColor: .systemBackground))
-                } else if loading { ProgressView(String(localized: "加载预览…")).padding(20).background(.regularMaterial, in: .rect(cornerRadius: 18)) }
-                else if !canRead {
+                    .background(AppTheme.appBackground(colorScheme))
+                } else if loading { ProgressView(String(localized: "加载预览…")).padding(20).background(.regularMaterial, in: .rect(cornerRadius: AppRadius.md)) }
+                else if !canRead, url == nil {
                     // Offline: nothing was ever requested, so without this the
-                    // sheet is a blank page with a footer.
+                    // sheet is a blank page with a footer. A loaded preview is
+                    // deliberately left on screen (with its scroll position).
                     ContentUnavailableView {
                         Label(String(localized: "设备或网络已离线"), appSymbol: "wifi.slash")
                     } description: {
@@ -74,11 +79,14 @@ struct WorkspaceFilePreviewSheet: View {
                 }
                 SheetCloseToolbar { dismiss() }
             }
+            // Inside the NavigationStack so the toast sits below the bar
+            // instead of covering it.
+            .overlay(alignment: .top) {
+                ChatErrorToasts(store: toasts, isRetrying: false, onRetry: { _ in })
+                    .padding(.top, 8)
+            }
         }
         .appSheetPresentation(.expanded)
-        .overlay(alignment: .top) {
-            ChatErrorToasts(store: toasts, isRetrying: false, onRetry: { _ in })
-        }
         .sheet(item: $downloadedFile) { file in
             WorkspaceFileActivitySheet(file: file) { error in
                 downloadedFile = nil
@@ -86,14 +94,23 @@ struct WorkspaceFilePreviewSheet: View {
             }
         }
         .task(id: "\(attempt):\(canRead)") {
-            guard canRead else { loading = false; return }
-            // Reload needs a fresh entry token; the previous token may be consumed.
+            guard canRead else {
+                // A brief connectivity blip keeps the already-rendered WKWebView
+                // and its scroll position; the footer explains offline state.
+                if url == nil { loading = false }
+                return
+            }
+            // Only an explicit reload (the attempt changed) or the first load
+            // needs a fresh one-use entry token. Replacing `url` when `canRead`
+            // flips back would recreate the web view and lose the scroll.
+            if url != nil, loadedAttempt == attempt { return }
             loading = true; error = nil; url = nil; isDownloading = false
             do {
                 let prepared = try await preparePreviewURL()
                 try Task.checkCancellation()
                 guard canRead else { return }
                 url = prepared
+                loadedAttempt = attempt
             } catch { if !Task.isCancelled { loading = false; self.error = error.localizedDescription } }
         }
         .task(id: browserRequest) {

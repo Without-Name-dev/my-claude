@@ -38,6 +38,14 @@ enum V2MobileNetworking {
 
     static func configuration() -> URLSessionConfiguration {
         let config = URLSessionConfiguration.ephemeral
+        // Account sessions authenticate with the HttpOnly `rcs_session`
+        // cookie. An ephemeral configuration would otherwise keep a private
+        // in-memory cookie store, so the login performed by `APIClient` would
+        // never reach the V2 API or survive a relaunch. HttpOnly restricts
+        // JavaScript, not the native cookie jar.
+        config.httpCookieStorage = .shared
+        config.httpShouldSetCookies = true
+        config.httpCookieAcceptPolicy = .always
         config.waitsForConnectivity = true
         config.timeoutIntervalForRequest = 30
         config.timeoutIntervalForResource = 90

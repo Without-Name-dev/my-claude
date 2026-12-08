@@ -34,7 +34,7 @@ struct ModelProviderSettingsView: View {
                 if providers.isEmpty {
                     Section {
                         ContentUnavailableView {
-                            Label(String(localized: "还没有模型供应商"), appSymbol: "sparkles")
+                            Label(String(localized: "还没有模型供应商"), systemImage: "sparkles")
                         } description: {
                             Text(String(localized: "添加一个供应商，把这个账号的 Claude 会话路由到它。"))
                         } actions: {

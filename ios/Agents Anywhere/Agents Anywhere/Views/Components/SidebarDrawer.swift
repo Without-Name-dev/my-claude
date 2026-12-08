@@ -8,29 +8,31 @@ import AppKit
 
 struct SidebarDrawerConfiguration: Sendable {
     let revealFraction: CGFloat
+    /// A fraction alone lets the drawer fill nearly the whole phone screen on
+    /// wide models; cap it so the content card stays visible.
+    let maxRevealWidth: CGFloat
     let edgeActivationWidth: CGFloat
     let sidebarClosedScale: CGFloat
     let sidebarOverlayOpacity: CGFloat
-    let contentOverlayOpacity: CGFloat
     let sidebarHeaderEdgeEffectStyle: ScrollEdgeEffectStyle
 
     init(
         revealFraction: CGFloat = 0.75,
+        maxRevealWidth: CGFloat = .greatestFiniteMagnitude,
         edgeActivationWidth: CGFloat = 44,
         sidebarClosedScale: CGFloat = 0.95,
         sidebarOverlayOpacity: CGFloat = 0.5,
-        contentOverlayOpacity: CGFloat = 0.14,
         sidebarHeaderEdgeEffectStyle: ScrollEdgeEffectStyle = .soft
     ) {
         self.revealFraction = revealFraction
+        self.maxRevealWidth = maxRevealWidth
         self.edgeActivationWidth = edgeActivationWidth
         self.sidebarClosedScale = sidebarClosedScale
         self.sidebarOverlayOpacity = sidebarOverlayOpacity
-        self.contentOverlayOpacity = contentOverlayOpacity
         self.sidebarHeaderEdgeEffectStyle = sidebarHeaderEdgeEffectStyle
     }
 
-    static let chat = SidebarDrawerConfiguration()
+    static let chat = SidebarDrawerConfiguration(revealFraction: 0.82, maxRevealWidth: 320)
 }
 
 enum SidebarDrawerPresentation: Equatable, Sendable {
@@ -100,6 +102,9 @@ struct SidebarDrawer<SidebarHeader: View, SidebarContent: View, MainContent: Vie
 
     private let presentation: SidebarDrawerPresentation
     private let configuration: SidebarDrawerConfiguration
+    /// Changes whenever the shell's destination changes. The native split
+    /// view uses it to leave its sidebar column in compact widths.
+    private let selectionToken: String
     private let sidebarHeader: (EdgeInsets) -> SidebarHeader
     private let sidebarContent: (EdgeInsets) -> SidebarContent
     private let mainContent: (EdgeInsets) -> MainContent
@@ -108,6 +113,7 @@ struct SidebarDrawer<SidebarHeader: View, SidebarContent: View, MainContent: Vie
         isOpen: Binding<Bool>,
         presentation: SidebarDrawerPresentation,
         configuration: SidebarDrawerConfiguration,
+        selectionToken: String = "",
         @ViewBuilder sidebarHeader: @escaping (EdgeInsets) -> SidebarHeader,
         @ViewBuilder sidebar: @escaping (EdgeInsets) -> SidebarContent,
         @ViewBuilder content: @escaping (EdgeInsets) -> MainContent
@@ -115,6 +121,7 @@ struct SidebarDrawer<SidebarHeader: View, SidebarContent: View, MainContent: Vie
         _isOpen = isOpen
         self.presentation = presentation
         self.configuration = configuration
+        self.selectionToken = selectionToken
         self.sidebarHeader = sidebarHeader
         self.sidebarContent = sidebar
         self.mainContent = content
@@ -124,6 +131,7 @@ struct SidebarDrawer<SidebarHeader: View, SidebarContent: View, MainContent: Vie
         if presentation == .nativeSidebar {
             SidebarDrawerNativeSplitView(
                 isOpen: $isOpen,
+                selectionToken: selectionToken,
                 sidebarHeaderEdgeEffectStyle: configuration.sidebarHeaderEdgeEffectStyle,
                 sidebarHeader: sidebarHeader,
                 sidebarContent: sidebarContent,
@@ -183,6 +191,7 @@ private struct SidebarDrawerInteractive<
     private let mainContent: MainContent
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.colorScheme) private var colorScheme
 
     @State private var motion: SidebarDrawerMotion
     @State private var dragStartProgress: CGFloat?
@@ -212,14 +221,15 @@ private struct SidebarDrawerInteractive<
         GeometryReader { fullScreenGeometry in
             let screenSize = fullScreenGeometry.size
             let revealWidth = max(
-                screenSize.width * configuration.revealFraction.clamped(to: 0.01 ... 1),
+                min(screenSize.width * configuration.revealFraction.clamped(to: 0.01 ... 1),
+                    configuration.maxRevealWidth),
                 1
             )
             let interaction = DrawerInteractionState(isOpen: isOpen, progress: motion.restingProgress,
                 isAnimating: isAnimating, isDragging: dragStartProgress != nil)
 
             ZStack(alignment: .leading) {
-                drawerSystemBackground
+                AppTheme.appBackground(colorScheme)
 
                 SidebarDrawerSidebar(
                     width: revealWidth,
@@ -244,8 +254,7 @@ private struct SidebarDrawerInteractive<
                 .modifier(SidebarDrawerCardMotion(
                     motion: motion,
                     isFullyClosed: interaction.acceptsContentTouches,
-                    revealWidth: revealWidth,
-                    overlayOpacity: configuration.contentOverlayOpacity.clamped(to: 0 ... 1)
+                    revealWidth: revealWidth
                 ))
                 .allowsHitTesting(interaction.acceptsContentTouches)
                 .accessibilityHidden(!interaction.acceptsContentTouches)
@@ -514,24 +523,30 @@ private struct SidebarDrawerNativeSplitView<
 >: View {
     @Binding private var isOpen: Bool
 
+    private let selectionToken: String
     private let sidebarHeader: (EdgeInsets) -> SidebarHeader
     private let sidebarContent: (EdgeInsets) -> SidebarContent
     private let mainContent: (EdgeInsets) -> MainContent
     private let sidebarHeaderEdgeEffectStyle: ScrollEdgeEffectStyle
 
     @State private var columnVisibility: NavigationSplitViewVisibility
+    // Persist which column a compact-width iPad (Slide Over) shows.
+    @State private var preferredCompactColumn: NavigationSplitViewColumn = .detail
     @State private var isAnimating = false
     @State private var animationGeneration = 0
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.horizontalSizeClass) private var horizontalSizeClass
 
     init(
         isOpen: Binding<Bool>,
+        selectionToken: String,
         sidebarHeaderEdgeEffectStyle: ScrollEdgeEffectStyle,
         sidebarHeader: @escaping (EdgeInsets) -> SidebarHeader,
         sidebarContent: @escaping (EdgeInsets) -> SidebarContent,
         mainContent: @escaping (EdgeInsets) -> MainContent
     ) {
         _isOpen = isOpen
+        self.selectionToken = selectionToken
         _columnVisibility = State(initialValue: isOpen.wrappedValue ? .all : .detailOnly)
         self.sidebarHeaderEdgeEffectStyle = sidebarHeaderEdgeEffectStyle
         self.sidebarHeader = sidebarHeader
@@ -540,7 +555,8 @@ private struct SidebarDrawerNativeSplitView<
     }
 
     var body: some View {
-        NavigationSplitView(columnVisibility: $columnVisibility) {
+        NavigationSplitView(columnVisibility: $columnVisibility,
+                            preferredCompactColumn: $preferredCompactColumn) {
             GeometryReader { geometry in
                 let safeAreaInsets = geometry.safeAreaInsets
 
@@ -549,9 +565,12 @@ private struct SidebarDrawerNativeSplitView<
                     header: sidebarHeader(safeAreaInsets),
                     content: sidebarContent(safeAreaInsets)
                 )
-                .toolbar(removing: .sidebarToggle)
+                // Regular width keeps the app's own menu button (the system
+                // toggle is removed). A compact split needs the system control
+                // back so Slide Over has a way out of the sidebar column.
+                .toolbar(removing: horizontalSizeClass == .compact ? nil : ToolbarDefaultItemKind.sidebarToggle)
             }
-            .toolbar(.hidden, for: .navigationBar)
+            .toolbar(horizontalSizeClass == .compact ? .visible : .hidden, for: .navigationBar)
             .navigationSplitViewColumnWidth(min: 240, ideal: 300, max: 360)
         } detail: {
             GeometryReader { geometry in
@@ -581,12 +600,44 @@ private struct SidebarDrawerNativeSplitView<
                 break
             }
         }
+        .onChange(of: preferredCompactColumn) { _, newValue in
+            // Compact splits move columns through this binding instead.
+            guard horizontalSizeClass == .compact else { return }
+            let open = newValue == .sidebar
+            if isOpen != open { isOpen = open }
+        }
+        .onChange(of: horizontalSizeClass, initial: true) { _, newValue in
+            guard newValue == .compact else { return }
+            // Entering Slide Over/narrow split: align the shared open state
+            // with the column the system is actually showing.
+            let open = preferredCompactColumn == .sidebar
+            if isOpen != open { isOpen = open }
+        }
+        .onChange(of: selectionToken) { _, _ in
+            // Picking a destination in the sidebar column must reveal detail;
+            // a compact split ignores `columnVisibility`.
+            guard horizontalSizeClass == .compact else { return }
+            if preferredCompactColumn != .detail {
+                preferredCompactColumn = .detail
+            }
+        }
     }
 
     private func updateColumns(open: Bool) {
         animationGeneration &+= 1
         let generation = animationGeneration
         isAnimating = true
+        if horizontalSizeClass == .compact {
+            // Keep the regular-width fallback in step: when the window grows
+            // back, `columnVisibility` must not disagree with `isOpen`.
+            columnVisibility = open ? .all : .detailOnly
+            withAnimation(reduceMotion ? nil : .smooth(duration: 0.3), completionCriteria: .removed) {
+                preferredCompactColumn = open ? .sidebar : .detail
+            } completion: {
+                if animationGeneration == generation { isAnimating = false }
+            }
+            return
+        }
         withAnimation(reduceMotion ? nil : .smooth(duration: 0.3), completionCriteria: .removed) {
             columnVisibility = open ? .all : .detailOnly
         } completion: {
@@ -595,6 +646,9 @@ private struct SidebarDrawerNativeSplitView<
     }
 
     private var columnsNeedUpdate: Bool {
+        if horizontalSizeClass == .compact {
+            return (preferredCompactColumn == .sidebar) != isOpen
+        }
         switch columnVisibility {
         case .all, .doubleColumn: return !isOpen
         case .detailOnly: return isOpen
@@ -641,6 +695,7 @@ private struct SidebarDrawerSidebar<Header: View, Content: View>: View {
     let edgeEffectStyle: ScrollEdgeEffectStyle
     let header: Header
     let content: Content
+    @Environment(\.colorScheme) private var colorScheme
 
     var body: some View {
         content
@@ -654,7 +709,7 @@ private struct SidebarDrawerSidebar<Header: View, Content: View>: View {
             }
             .frame(width: width)
             .frame(maxHeight: .infinity, alignment: .leading)
-            .background(drawerSystemBackground)
+            .background(AppTheme.appBackground(colorScheme))
     }
 }
 
@@ -662,6 +717,7 @@ private struct SidebarDrawerMainCard<Content: View>: View {
     let size: CGSize
     let isFullyClosed: Bool
     let content: Content
+    @Environment(\.colorScheme) private var colorScheme
 
     var body: some View {
         // Once settled, cover the entire window and let the system clip its
@@ -675,7 +731,7 @@ private struct SidebarDrawerMainCard<Content: View>: View {
             // this moving card's intersection with the window.
             .ignoresSafeArea()
             .frame(width: size.width, height: size.height)
-            .background(drawerSystemBackground, in: screenShape)
+            .background(AppTheme.appBackground(colorScheme), in: screenShape)
             .clipShape(screenShape)
             .contentShape(screenShape)
     }
@@ -717,12 +773,13 @@ private struct SidebarDrawerSidebarMotion: ViewModifier {
     let motion: SidebarDrawerMotion
     let closedScale: CGFloat
     let overlayOpacity: CGFloat
+    @Environment(\.colorScheme) private var colorScheme
 
     func body(content: Content) -> some View {
         let progress = motion.progress
         content
             .overlay {
-                drawerSystemBackground
+                AppTheme.appBackground(colorScheme)
                     .opacity(overlayOpacity * (1 - progress))
                     .allowsHitTesting(false)
             }
@@ -734,7 +791,7 @@ private struct SidebarDrawerCardMotion: ViewModifier {
     let motion: SidebarDrawerMotion
     let isFullyClosed: Bool
     let revealWidth: CGFloat
-    let overlayOpacity: CGFloat
+    @Environment(\.colorScheme) private var colorScheme
 
     func body(content: Content) -> some View {
         let progress = motion.progress
@@ -746,21 +803,24 @@ private struct SidebarDrawerCardMotion: ViewModifier {
                 // into an animated shadow layer repaints its text during a pan.
                 // Keep the drawn shadow constant and fade its layer: a changing
                 // radius re-blurs a full-screen shape on every frame.
-                screenShape.fill(drawerSystemBackground)
+                screenShape.fill(AppTheme.appBackground(colorScheme))
                     .shadow(color: .black.opacity(0.28), radius: 18, x: -3, y: 0)
                     .opacity(progress)
                     .allowsHitTesting(false)
             }
             // Constant fills with layer opacity composite without redrawing.
             .overlay {
+                // `drawerScrim` already carries the final alpha (0.45 dark,
+                // 0.08 light); multiplying by a second opacity dimmed it to
+                // 6.3% / 1.1%. Only fade the layer in with the drawer.
                 screenShape
-                    .fill(.white)
-                    .opacity(overlayOpacity * progress)
+                    .fill(AppTheme.drawerScrim(colorScheme))
+                    .opacity(progress)
                     .allowsHitTesting(false)
             }
             .overlay {
                 screenShape
-                    .stroke(Color.primary.opacity(0.2), lineWidth: 1)
+                    .stroke(Color.primary.opacity(0.10), lineWidth: 1)
                     .opacity(progress)
                     .allowsHitTesting(false)
             }
@@ -800,14 +860,4 @@ private extension Double {
     func clamped(to range: ClosedRange<Double>) -> Double {
         Swift.min(Swift.max(self, range.lowerBound), range.upperBound)
     }
-}
-
-private var drawerSystemBackground: Color {
-#if canImport(UIKit)
-    Color(uiColor: .systemBackground)
-#elseif canImport(AppKit)
-    Color(nsColor: .windowBackgroundColor)
-#else
-    Color.clear
-#endif
 }

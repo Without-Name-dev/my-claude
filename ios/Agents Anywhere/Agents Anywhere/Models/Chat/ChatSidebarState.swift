@@ -5,8 +5,8 @@ nonisolated struct ChatSidebarState: Equatable {
     enum Layout {
         case drawer, regularSplit
 
-        static func resolve(hasRegularWidth: Bool) -> Layout {
-            hasRegularWidth ? .regularSplit : .drawer
+        static func resolve(deviceIsPad: Bool) -> Layout {
+            deviceIsPad ? .regularSplit : .drawer
         }
     }
     private(set) var layout = Layout.drawer

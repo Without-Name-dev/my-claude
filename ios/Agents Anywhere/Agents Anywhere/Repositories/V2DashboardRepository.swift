@@ -1,6 +1,18 @@
 import Foundation
 import Observation
 
+/// A write refused because the target device is offline. Distinct from
+/// `URLError(.notConnectedToInternet)`, which the UI reports as "the phone has
+/// no network" — the phone may be perfectly online while the device is asleep.
+nonisolated enum V2DashboardWriteError: LocalizedError {
+    case deviceOffline
+    var errorDescription: String? {
+        switch self {
+        case .deviceOffline: String(localized: "目标设备当前离线，请等待设备重新连接后再试。")
+        }
+    }
+}
+
 /// Account-scoped list cache. HTTP, push and explicit mutations share a revision
 /// fence, so a late read cannot replace a newer snapshot or user action.
 @MainActor @Observable
@@ -60,7 +72,12 @@ final class V2DashboardRepository {
             await self?.flushCache()
         }
     }
-    var canWrite: Bool { isValid && isFresh && network.availability != .offline }
+    /// A write may be attempted whenever the path is not offline. `isFresh`
+    /// only says the cached projection has not been confirmed by a snapshot;
+    /// it must not turn a reachable server into a read-only device.
+    var canWrite: Bool {
+        V2WriteGate.permitsAttempt(isValid: isValid, dashboardIsFresh: isFresh, network: network)
+    }
     func updateNetwork(_ network: V2NetworkStatus) {
         self.network = network
         // Confirmed freshness ends the moment the device is offline. Keeping
@@ -191,10 +208,10 @@ final class V2DashboardRepository {
 
     func createProject(name: String, connectorID: String, path: String, reusing projectID: String? = nil) async throws -> V2Project {
         try requireWritable()
-        guard connectors.contains(where: { $0.id == connectorID && $0.status == .online }) else { throw URLError(.notConnectedToInternet) }
+        guard connectors.contains(where: { $0.id == connectorID && $0.status == .online }) else { throw V2DashboardWriteError.deviceOffline }
         let latest = try await service.projectAPI.list()
         try requireWritable()
-        guard connectors.contains(where: { $0.id == connectorID && $0.status == .online }) else { throw URLError(.notConnectedToInternet) }
+        guard connectors.contains(where: { $0.id == connectorID && $0.status == .online }) else { throw V2DashboardWriteError.deviceOffline }
         projects = latest.projects; changed()
         let os = connectors.first { $0.id == connectorID }?.deviceOs
         guard let key = ProjectWorkspacePath.key(path, deviceOS: os) else {
@@ -246,7 +263,7 @@ final class V2DashboardRepository {
     }
     func upsertProject(_ project: V2Project) {
         guard isValid else { return }
-        if let old = projects.first(where: { $0.id == project.id }), old.updatedAt > project.updatedAt { return }
+        if let old = projects.first(where: { $0.id == project.id }), isNewer(old.updatedAt, than: project.updatedAt) { return }
         generation += 1; projectGeneration += 1
         projects.removeAll { $0.id == project.id }; projects.append(project); changed()
     }
@@ -255,9 +272,18 @@ final class V2DashboardRepository {
                                                updatedAt: (T) -> String) -> [T] {
         let existing = Dictionary(current.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
         return incoming.map { value in
-            if let old = existing[value.id], updatedAt(old) > updatedAt(value) { return old }
+            if let old = existing[value.id], isNewer(updatedAt(old), than: updatedAt(value)) { return old }
             return value
         }
+    }
+
+    /// Wire timestamps are ISO 8601 strings. Comparing them as text is wrong
+    /// across formats ("…Z" sorts after "….123Z" though it is earlier); parse
+    /// with V2Timestamp and keep the string comparison only as a fallback for
+    /// a value the parser cannot read.
+    private func isNewer(_ lhs: String, than rhs: String) -> Bool {
+        if let left = V2Timestamp.seconds(lhs), let right = V2Timestamp.seconds(rhs) { return left > right }
+        return lhs > rhs
     }
 
     private func mergeByNewest(_ incoming: [V2Connector], current: [V2Connector]) -> [V2Connector] {

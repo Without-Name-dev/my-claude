@@ -63,14 +63,23 @@ final class V2StreamCoordinator {
     private var lastFrameAt = ContinuousClock.now
     private var connectionStartedAt = ContinuousClock.now
     private var stallWatchdog: Task<Void, Never>?
+    /// A terminal 401. Kept until this coordinator is invalidated (sign-out
+    /// tears down the services); new consumers receive it instead of silently
+    /// opening a legacy socket that would be rejected the same way.
+    private var authenticationFailure: Error?
 
     /// Called once, when the first dashboard snapshot arrives.
     var prefetchSessions: (([V2SessionMeta]) -> Void)?
 
+    /// Called when the socket rejects the credential (401). There is no
+    /// transport recovery for an expired or revoked token, so the owner must
+    /// sign out and re-authenticate instead of waiting for a reconnect.
+    var onAuthenticationFailure: ((Error) -> Void)?
+
     /// Whether the shared socket is ready right now. Consumers that synthesise
     /// a "subscribed" signal must ask first: claiming a subscription while the
     /// stream reconnects reports a page as live with nothing behind it.
-    var isReady: Bool { state == .connected && !isInvalidated }
+    var isReady: Bool { state == .connected && !isInvalidated && authenticationFailure == nil }
 
     init(
         realtimeAPI: any V2RealtimeAPIProtocol,
@@ -202,6 +211,8 @@ final class V2StreamCoordinator {
         bufferOrder.removeAll()
         lastDashboardSnapshot = nil
         prefetchSessions = nil
+        onAuthenticationFailure = nil
+        authenticationFailure = nil
     }
 
     // MARK: - Readiness
@@ -210,6 +221,9 @@ final class V2StreamCoordinator {
     /// task owns state and this poll only observes it. The loop is short-lived
     /// (a few seconds at app start) and keeps the failure path obvious.
     private func awaitReady() async throws {
+        // A rejected bearer outranks fallback: the legacy sockets would issue
+        // the same 401, and reporting "unavailable" hid the need to sign in.
+        if let authenticationFailure { throw authenticationFailure }
         if isInvalidated || Self.processFallbackEngaged || state == .fallback {
             throw V2StreamError.unavailable
         }
@@ -263,7 +277,8 @@ final class V2StreamCoordinator {
 
     private func start() {
         guard state == .idle, connectionTask == nil, !isSuspended, !isOffline,
-              !isInvalidated, !Self.processFallbackEngaged else { return }
+              !isInvalidated, !Self.processFallbackEngaged,
+              authenticationFailure == nil else { return }
         state = .connecting
         connectionStartedAt = .now
         connectionGeneration &+= 1
@@ -398,16 +413,20 @@ final class V2StreamCoordinator {
                     if state != .fallback { state = .idle }
                     return
                 }
-                // Retry only failures a new connection can fix. Expired
-                // credentials, a missing endpoint or a peer that never spoke
-                // the unified protocol are terminal for this process; those
-                // consumers fall back to the legacy sockets instead of
-                // reconnecting forever.
+                // Retry only failures a new connection can fix. A rejected
+                // bearer (401) is not a transport problem: it must surface
+                // as an authentication failure so the app signs out, never as
+                // a quiet fallback to legacy sockets that would fail the same.
                 //
                 // This used to require a successful connection first, but that
                 // flag resets with every loop: an app launched offline (or
                 // resumed after a suspend) fell back permanently on the first
                 // transient failure, and every later login inherited it.
+                if V2ClientFailure(error).kind == .authentication {
+                    TimelineTrace.shared.record("STREAM.auth", "authentication rejected; signing out")
+                    failAuthentication(error)
+                    return
+                }
                 guard Self.isRetryable(error) else {
                     TimelineTrace.shared.record("STREAM.fallback", "error=\(V2ClientFailure(error).kind)")
                     engageFallback()
@@ -417,6 +436,11 @@ final class V2StreamCoordinator {
                     "attempt=\(attempt) kind=\(V2ClientFailure(error).kind)")
                 clearConnectionBuffers()
                 state = .connecting
+                // The socket is down and this loop is only sleeping before
+                // another attempt. Tell open sessions now so the page shows
+                // reconnecting instead of claiming live until the 60 s stall
+                // watchdog finally gives up.
+                signalSessionObserversReconnecting()
                 attempt += 1
                 do { try await Task.sleep(for: reconnectDelay(attempt: attempt)) }
                 catch {
@@ -445,6 +469,26 @@ final class V2StreamCoordinator {
         let capped = min(pow(2.0, Double(min(attempt, 5))), 30.0)
         let jitter = Double.random(in: 0...(capped * 0.4))
         return .seconds(capped + jitter)
+    }
+
+    /// Ends every observer with the rejection and lets the owner sign out.
+    /// Idempotent: several connection tasks can surface the same 401.
+    private func failAuthentication(_ error: Error) {
+        guard authenticationFailure == nil else { return }
+        authenticationFailure = error
+        connectionGeneration &+= 1
+        connectionTask?.cancel()
+        connectionTask = nil
+        stallWatchdog?.cancel()
+        stallWatchdog = nil
+        state = .idle
+        for continuation in dashboardObservers.values { continuation.finish(throwing: error) }
+        dashboardObservers.removeAll()
+        for observers in sessionObservers.values {
+            for continuation in observers.values { continuation.finish(throwing: error) }
+        }
+        sessionObservers.removeAll()
+        onAuthenticationFailure?(error)
     }
 
     private func engageFallback() {
@@ -492,6 +536,30 @@ final class V2StreamCoordinator {
     private func signalSessionObservers() {
         for (id, observers) in sessionObservers {
             let marker = V2SessionEvent.subscribedMarker(sessionId: id)
+            for continuation in observers.values {
+                if case .dropped = continuation.yield(marker) {
+                    continuation.finish(throwing: HTTPError.streamOverflow)
+                }
+            }
+        }
+    }
+
+    /// A client-side signal for the shared socket's retry backoff. Unlike the
+    /// subscribed marker it does not claim a live socket; the repository only
+    /// switches its connection state to reconnecting and keeps recovering from
+    /// its cursor once the next ready frame arrives.
+    private func signalSessionObserversReconnecting() {
+        for (id, observers) in sessionObservers {
+            let marker = V2SessionEvent(
+                protocolVersion: "1.0",
+                eventId: "client-reconnecting-\(id)",
+                sequence: 0,
+                cursor: "seq:0",
+                type: "session.reconnecting",
+                sessionId: id,
+                emittedAt: Date().ISO8601Format(),
+                payload: .null
+            )
             for continuation in observers.values {
                 if case .dropped = continuation.yield(marker) {
                     continuation.finish(throwing: HTTPError.streamOverflow)

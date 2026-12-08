@@ -24,6 +24,11 @@ final class V2ClientServices {
     let devicePairing: V2DevicePairingService
     let agentSetup: AgentSetupCoordinator
     private var agentModels: [String: DeviceAgentModel] = [:]
+    /// A freshly paired connector is asked for its agent model before the next
+    /// dashboard snapshot lists it. Remembering when the model was created
+    /// keeps the cleanup below from invalidating it in that observation window.
+    private var agentModelCreatedAt: [String: Date] = [:]
+    private let agentModelPairingGrace: TimeInterval = 30
     let deviceManagement: V2DeviceManagementService
     let modelProviders: V2ModelProviderService
     let workspaceFiles: V2WorkspaceFilesService
@@ -111,7 +116,11 @@ final class V2ClientServices {
             self?.dashboardRepository.updateNetwork(status)
             self?.agentSetup.updateNetwork(status)
             self?.updateAgentConnections()
-            self?.sessionReads.updateConnectivity(self?.dashboardRepository.isFresh == true ? status : .init(availability: .offline))
+            // Only the real path state matters here. A dashboard that has not
+            // refreshed yet is stale, not offline; feeding a synthetic offline
+            // status froze receipts and made writers believe the server was
+            // unreachable until the next snapshot.
+            self?.sessionReads.updateConnectivity(status)
             self?.onConnectivityChange?(status)
         }
         connectivity.start()
@@ -121,6 +130,7 @@ final class V2ClientServices {
         if let model = agentModels[connectorID] { return model }
         let model = DeviceAgentModel(connectorID: connectorID, service: deviceManagement)
         agentModels[connectorID] = model
+        agentModelCreatedAt[connectorID] = Date()
         updateAgentConnections()
         return model
     }
@@ -130,10 +140,18 @@ final class V2ClientServices {
         let online = Set(connectors.filter { $0.status == .online }.map(\.id))
         // A deleted connector must take its model with it: the map, each
         // model's inventory and its service reference otherwise live until
-        // sign-out.
+        // sign-out. Before the dashboard has loaded, however, an empty
+        // connector list is "unknown", not "deleted" — and a model requested
+        // right after pairing has not reached the next snapshot yet.
         let live = Set(connectors.map(\.id))
-        for id in Array(agentModels.keys) where !live.contains(id) {
-            agentModels.removeValue(forKey: id)?.invalidate()
+        if dashboardRepository.hasLoaded {
+            let cutoff = Date().addingTimeInterval(-agentModelPairingGrace)
+            for id in live { agentModelCreatedAt[id] = nil }
+            for id in Array(agentModels.keys) where !live.contains(id) {
+                if let created = agentModelCreatedAt[id], created > cutoff { continue }
+                agentModels.removeValue(forKey: id)?.invalidate()
+                agentModelCreatedAt[id] = nil
+            }
         }
         for (id, model) in agentModels { model.updateConnection(dashboardRepository.isFresh && online.contains(id) && connectivity.status.availability != .offline) }
         if dashboardRepository.isFresh { agentSetup.updateConnectors(connectors) }
@@ -166,7 +184,7 @@ final class V2ClientServices {
         newSession.onStaged = nil; newSession.onBound = nil; newSession.onFailed = nil; newSession.onProjectResolved = nil
         Task { await localStore.close(removing: removingCache) }
         agentSetup.invalidate()
-        agentModels.values.forEach { $0.invalidate() }; agentModels = [:]
+        agentModels.values.forEach { $0.invalidate() }; agentModels = [:]; agentModelCreatedAt = [:]
         streamCoordinator.invalidate()
         dashboardRepository.invalidate()
         sessionReads.invalidate()

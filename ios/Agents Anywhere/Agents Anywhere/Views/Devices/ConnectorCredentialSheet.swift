@@ -71,6 +71,7 @@ private enum ConnectorCredentialField: Hashable {
 }
 
 private struct ConnectorCredentialValue: View {
+    @Environment(\.colorScheme) private var colorScheme
     let title: LocalizedStringResource
     let value: String
     let copied: Bool
@@ -99,6 +100,6 @@ private struct ConnectorCredentialValue: View {
             }
         }
         .padding(14)
-        .background(Color(uiColor: .secondarySystemBackground), in: RoundedRectangle(cornerRadius: 8))
+        .background(AppTheme.surface2(colorScheme), in: RoundedRectangle(cornerRadius: 8))
     }
 }

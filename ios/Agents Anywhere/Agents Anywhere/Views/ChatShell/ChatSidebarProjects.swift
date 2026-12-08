@@ -248,10 +248,17 @@ struct ArchivedSessionsSheet: View {
                 if archived.isEmpty {
                     ContentUnavailableView(String(localized: "没有归档会话"), systemImage: "archivebox",
                         description: Text(String(localized: "归档的会话会显示在这里。")))
-                } else if !repository.canWrite {
-                    // Offline or stale, the restore buttons die silently.
-                    Label(String(localized: "网络已断开或数据过期，下拉刷新后可恢复会话。"), appSymbol: "wifi.slash")
-                        .font(.footnote).foregroundStyle(.secondary).padding(12)
+                }
+            }
+            // Offline or stale, the restore buttons die silently. Show this as a
+            // reserved banner above the list instead of drawing it over rows.
+            .safeAreaInset(edge: .top, spacing: 0) {
+                if !archived.isEmpty && !repository.canWrite {
+                    Label(String(localized: "网络已断开或数据过期，下拉刷新后可恢复会话。"), systemImage: "wifi.slash")
+                        .font(.footnote).foregroundStyle(.secondary)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding(.horizontal, 16).padding(.vertical, 10)
+                        .background(.regularMaterial)
                 }
             }
             .navigationTitle(String(localized: "归档会话")).navigationBarTitleDisplayMode(.inline)

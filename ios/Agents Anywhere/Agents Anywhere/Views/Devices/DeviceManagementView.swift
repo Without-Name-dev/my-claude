@@ -47,6 +47,17 @@ struct DeviceManagementView: View {
     }
     private var canManage: Bool { dashboard.canWrite && !model.isDeviceActionRunning && !model.isArchiveActionRunning && !busy }
     private var canReadFiles: Bool { dashboard.canWrite && connector.status == .online }
+    /// Why a management action is refused, used when a disabled-looking entry
+    /// point is still invoked. A bare `return` made the action look broken.
+    private var managementBlockedReason: String {
+        if dashboard.network.availability == .offline {
+            return String(localized: "网络已断开，暂时无法修改设备；当前显示缓存内容。")
+        }
+        if !dashboard.canWrite {
+            return String(localized: "暂时无法连接服务器，修改会在连接恢复后可用。")
+        }
+        return String(localized: "正在处理其他操作，请稍候再试。")
+    }
     private var workspaceChoices: [WorkspaceDirectoryChoice] {
         WorkspaceDirectoryChoice.recent(connectorID: connector.id, deviceOS: connector.deviceOs,
             home: nil, projects: deviceProjects, sessions: model.sessions)
@@ -105,7 +116,7 @@ struct DeviceManagementView: View {
                     Button(String(localized: "Rotate credential"), systemImage: "key") { confirmsRotation = true }.disabled(!canManage)
                     Button(String(localized: "Delete device"), systemImage: "trash", role: .destructive) { confirmsDeletion = true }.disabled(!canManage)
                 } label: {
-                    AppSymbol("ellipsis")
+                    AppSymbol(systemName: "ellipsis")
                 }.accessibilityLabel(String(localized: "Device actions"))
             }
         }
@@ -194,7 +205,9 @@ struct DeviceManagementView: View {
     }
 
     private var connectionDescription: String {
-        let status = !dashboard.canWrite ? String(localized: "Showing cached content") :
+        // `canWrite` no longer implies freshness; keep telling the reader when
+        // the list is cached even though actions may be attempted now.
+        let status = !dashboard.isFresh ? String(localized: "Showing cached content") :
             connector.status == .online ? String(localized: "Online") : String(localized: "Device offline")
         return [connector.deviceOs, status].compactMap { $0 }.joined(separator: " · ")
     }
@@ -221,7 +234,8 @@ struct DeviceManagementView: View {
         if model.isSelectingSessions { model.toggleSessionSelection(id) } else { onOpenSession(id) }
     }
     private func perform(_ operation: @escaping () async throws -> Void) {
-        guard canManage else { return }; busy = true
+        guard canManage else { report(managementBlockedReason, source: "action"); return }
+        busy = true
         Task {
             defer { busy = false }
             do { try await operation(); report(nil, source: "action") }
@@ -229,14 +243,16 @@ struct DeviceManagementView: View {
         }
     }
     private func performArchive(_ ids: [String], archived: Bool) {
-        guard !ids.isEmpty, canManage else { return }; busy = true
+        guard !ids.isEmpty else { return }
+        guard canManage else { report(managementBlockedReason, source: "action"); return }
+        busy = true
         Task {
             defer { busy = false }
             if await onSetSessionsArchived(ids, archived) { model.stopSelectingSessions() }
         }
     }
     private func archiveAll() {
-        guard canManage else { return }
+        guard canManage else { report(managementBlockedReason, source: "action"); return }
         if let id = model.projectID {
             let archived = model.sessionFilter != .archived
             perform { try await dashboard.archiveProject(id, archived: archived) }
@@ -248,16 +264,16 @@ struct DeviceManagementView: View {
         }
     }
     private func renameDevice() async {
-        guard canManage else { return }
+        guard canManage else { report(managementBlockedReason, source: "action"); return }
         if let updated = await model.renameConnector(connectorId: connector.id, name: proposedName, service: service) { onConnectorUpdated(updated) }
     }
     private func rotateCredential() async {
-        guard canManage else { return }
+        guard canManage else { report(managementBlockedReason, source: "action"); return }
         credential = await model.revokeConnector(connectorId: connector.id, service: service)
         if let credential { onConnectorUpdated(credential.connector) }
     }
     private func deleteDevice() async {
-        guard canManage else { return }
+        guard canManage else { report(managementBlockedReason, source: "action"); return }
         if await model.deleteConnector(connectorId: connector.id, service: service) { onConnectorDeleted(connector.id) }
     }
 }

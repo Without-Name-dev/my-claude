@@ -29,46 +29,48 @@ struct NewSessionView: View, Equatable {
     }
 
     var body: some View {
-        GeometryReader { geometry in
-            GeometryReader { viewport in
-                ScrollView {
-                    NewSessionContentLayout(viewportHeight: max(0, viewport.size.height - 48)) {
-                        NewSessionWelcomeView(deviceName: model.connector?.name,
-                            agentName: model.runtime?.sessionDisplayName,
-                            onChooseTarget: chooseTarget)
-                        statusContent
-                    }
-                        .padding(24)
-                        .frame(maxWidth: 760)
-                        .frame(maxWidth: .infinity)
-                        .background { ChatPageScrollEdge() }
+        // One GeometryReader, for the welcome's vertical centering. The old
+        // outer reader also fed the composer cap from live height; the keyboard
+        // shrank that height and resized the composer a second time, so the cap
+        // is now the same constant SessionChatView uses.
+        GeometryReader { viewport in
+            ScrollView {
+                NewSessionContentLayout(viewportHeight: max(0, viewport.size.height - 48)) {
+                    NewSessionWelcomeView(deviceName: model.connector?.name,
+                        agentName: model.runtime?.sessionDisplayName,
+                        onChooseTarget: chooseTarget)
+                    statusContent
                 }
-                .scrollDismissesKeyboard(.interactively)
-                .scrollEdgeEffectStyle(.soft, for: .top)
-                .refreshable { await refresh() }
+                    .padding(24)
+                    .frame(maxWidth: AppLayout.readingColumn)
+                    .frame(maxWidth: .infinity)
+                    .background { ChatPageScrollEdge() }
             }
-            .safeAreaInset(edge: .bottom, spacing: 0) {
-                VStack(alignment: .leading, spacing: 0) {
-                    // Follows the composer's glass edge in both states, a few
-                    // points inside it and slightly apart, to sit balanced.
-                    workspaceButton
-                        .padding(.horizontal, model.draft.isExpanded
-                            ? ChatControlMetrics.expandedHorizontalInset : ChatControlMetrics.collapsedHorizontalInset)
-                        .padding(.leading, 6)
-                        .padding(.bottom, 6)
-                ChatComposerDock(draft: model.draft, settings: model.settings,
-                    maximumEditorHeight: min(160, max(72, geometry.size.height * 0.30)), controls: controls,
-                    canSend: model.canPrepareCreation, canAttach: model.canAttach && model.prepared != nil,
-                    canSelectModel: model.prepared?.capabilities.allows("catalog.model") == true,
-                    canSelectPermission: model.prepared?.capabilities.allows("catalog.permission") == true,
-                    isBusy: model.isCreating, sendUnavailableReason: model.creationUnavailableReason,
-                    isLoadingSettings: model.isPreparing,
-                    onSend: { text in if let session = await model.create(text: text) { onCreated(session) } },
-                    onApplySettings: { model.saveSelections(); return true },
-                    onDraftChange: { model.scheduleDraftSave() })
-                }
-                .frame(maxWidth: ChatControlMetrics.maximumContentWidth).frame(maxWidth: .infinity)
+            .scrollDismissesKeyboard(.interactively)
+            .scrollEdgeEffectStyle(.soft, for: .top)
+            .refreshable { await refresh() }
+        }
+        .safeAreaInset(edge: .bottom, spacing: 0) {
+            VStack(alignment: .leading, spacing: 0) {
+                // Follows the composer's glass edge in both states, a few
+                // points inside it and slightly apart, to sit balanced.
+                workspaceButton
+                    .padding(.horizontal, model.draft.isExpanded
+                        ? ChatControlMetrics.expandedHorizontalInset : ChatControlMetrics.collapsedHorizontalInset)
+                    .padding(.leading, 6)
+                    .padding(.bottom, 6)
+            ChatComposerDock(draft: model.draft, settings: model.settings,
+                maximumEditorHeight: 160, controls: controls,
+                canSend: model.canPrepareCreation, canAttach: model.canAttach && model.prepared != nil,
+                canSelectModel: model.prepared?.capabilities.allows("catalog.model") == true,
+                canSelectPermission: model.prepared?.capabilities.allows("catalog.permission") == true,
+                isBusy: model.isCreating, sendUnavailableReason: model.creationUnavailableReason,
+                isLoadingSettings: model.isPreparing,
+                onSend: { text in if let session = await model.create(text: text) { onCreated(session) } },
+                onApplySettings: { model.saveSelections(); return true },
+                onDraftChange: { model.scheduleDraftSave() })
             }
+            .frame(maxWidth: ChatControlMetrics.maximumContentWidth).frame(maxWidth: .infinity)
         }
         .modifier(ChatPageToolbar(title: "", onMenu: onMenu))
         .toolbar {
@@ -155,7 +157,7 @@ struct NewSessionView: View, Equatable {
                 Button(String(localized: "Copy device ID"), systemImage: "doc.on.doc") { CopyAction.copy(device.id) }
             }
         } label: {
-            if model.isPreparing { ProgressView().controlSize(.mini) } else { AppSymbol("ellipsis") }
+            if model.isPreparing { ProgressView().controlSize(.mini) } else { AppSymbol(systemName: "ellipsis") }
         }
         .disabled(model.isCreating)
         .accessibilityLabel(String(localized: "Device actions"))
