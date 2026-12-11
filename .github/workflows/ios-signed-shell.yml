@@ -24,9 +24,9 @@ on:
   workflow_dispatch:
     inputs:
       runner:
-        description: "macOS runner label (macos-26 / macos-latest)"
+        description: "macOS runner label (macos-15-intel / macos-26 / macos-latest)"
         required: false
-        default: "macos-26"
+        default: "macos-15-intel"
 
 permissions:
   contents: write
@@ -38,7 +38,7 @@ concurrency:
 
 jobs:
   build:
-    runs-on: ${{ inputs.runner || 'macos-26' }}
+    runs-on: ${{ inputs.runner || 'macos-15-intel' }}
     timeout-minutes: 45
     steps:
       - name: Checkout
@@ -137,7 +137,9 @@ jobs:
           set -euo pipefail
           PLIST="ios/App/App/Info.plist"
           /usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString 9.9.18" "$PLIST"
-          /usr/libexec/PlistBuddy -c "Set :CFBundleVersion 1011" "$PLIST"
+          /usr/libexec/PlistBuddy -c "Set :CFBundleVersion 1012" "$PLIST"
+          /usr/libexec/PlistBuddy -c "Set :UIUserInterfaceStyle Light" "$PLIST" 2>/dev/null || \
+            /usr/libexec/PlistBuddy -c "Add :UIUserInterfaceStyle string Light" "$PLIST"
           # UIKit's own UI (the file-picker action sheet, permission alerts)
           # follows the app's declared localizations. Without zh-Hans here the
           # sheet says "Photo Library / Take Photo / Choose Files" even on a

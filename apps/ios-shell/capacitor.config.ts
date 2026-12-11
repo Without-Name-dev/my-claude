@@ -19,7 +19,14 @@ const config: CapacitorConfig = {
   ios: {
     // The web page owns the safe-area insets and the keyboard layout.
     contentInset: 'never',
-    backgroundColor: '#efeee9',
+    backgroundColor: '#ffffff',
+  },
+  plugins: {
+    Keyboard: {
+      resize: 'none',
+      style: 'LIGHT',
+      resizeOnFullScreen: false,
+    },
   },
 }
 
