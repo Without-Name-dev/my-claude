@@ -154,11 +154,16 @@ jobs:
           set -euo pipefail
           PLIST="ios/App/App/Info.plist"
           /usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString 9.9.18" "$PLIST"
-          /usr/libexec/PlistBuddy -c "Set :CFBundleVersion 1015" "$PLIST"
+          /usr/libexec/PlistBuddy -c "Set :CFBundleVersion 1016" "$PLIST"
           # The voice recorder plugin calls the microphone; iOS terminates the
           # app on the first permission request without this usage string.
           /usr/libexec/PlistBuddy -c "Set :NSMicrophoneUsageDescription 用于长按输入框进行语音输入" "$PLIST" 2>/dev/null || \
             /usr/libexec/PlistBuddy -c "Add :NSMicrophoneUsageDescription string 用于长按输入框进行语音输入" "$PLIST"
+          # iOS Speech transcribes the clip on-device/through Apple before the
+          # app falls back to the slower server-side ASR. Without this key the
+          # speech authorization request crashes the app.
+          /usr/libexec/PlistBuddy -c "Set :NSSpeechRecognitionUsageDescription 用于把语音输入转换为文字" "$PLIST" 2>/dev/null || \
+            /usr/libexec/PlistBuddy -c "Add :NSSpeechRecognitionUsageDescription string 用于把语音输入转换为文字" "$PLIST"
           /usr/libexec/PlistBuddy -c "Set :UIUserInterfaceStyle Light" "$PLIST" 2>/dev/null || \
             /usr/libexec/PlistBuddy -c "Add :UIUserInterfaceStyle string Light" "$PLIST"
           # UIKit's own UI (the file-picker action sheet, permission alerts)
@@ -306,10 +311,13 @@ jobs:
           test "$IPA_BUNDLE_ID" = "$BUNDLE_ID"
           IPA_BUILD=$(/usr/libexec/PlistBuddy -c "Print :CFBundleVersion" "$APP_DIR/Info.plist")
           echo "build number: $IPA_BUILD"
-          test "$IPA_BUILD" = "1015"
+          test "$IPA_BUILD" = "1016"
           MIC_USAGE=$(/usr/libexec/PlistBuddy -c "Print :NSMicrophoneUsageDescription" "$APP_DIR/Info.plist")
           echo "microphone usage: $MIC_USAGE"
           test -n "$MIC_USAGE"
+          SPEECH_USAGE=$(/usr/libexec/PlistBuddy -c "Print :NSSpeechRecognitionUsageDescription" "$APP_DIR/Info.plist")
+          echo "speech recognition usage: $SPEECH_USAGE"
+          test -n "$SPEECH_USAGE"
           PROMOTION=$(/usr/libexec/PlistBuddy -c "Print :CADisableMinimumFrameDurationOnPhone" "$APP_DIR/Info.plist")
           echo "CADisableMinimumFrameDurationOnPhone: $PROMOTION"
           if [ "$PROMOTION" != "true" ]; then
