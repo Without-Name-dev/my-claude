@@ -77,21 +77,20 @@ public class VoiceRecorderPlugin: CAPPlugin, CAPBridgedPlugin {
             let data = try? Data(contentsOf: fileURL)
             self.transcribeWithSpeech(fileURL: fileURL) { text in
                 try? FileManager.default.removeItem(at: fileURL)
-                if let text, !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                    call.resolve([
-                        "text": text,
-                        "mimeType": "audio/mp4"
-                    ])
-                    return
+                // Keep base64 for older web bundles that do not read `text`
+                // yet; newer bundles prefer `text` and skip the server.
+                var payload: [String: Any] = ["mimeType": "audio/mp4"]
+                if let data {
+                    payload["base64"] = data.base64EncodedString()
                 }
-                guard let data else {
+                if let text, !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    payload["text"] = text
+                }
+                guard payload["base64"] != nil || payload["text"] != nil else {
                     call.reject("读取录音文件失败")
                     return
                 }
-                call.resolve([
-                    "base64": data.base64EncodedString(),
-                    "mimeType": "audio/mp4"
-                ])
+                call.resolve(payload)
             }
         }
     }
@@ -133,6 +132,9 @@ public class VoiceRecorderPlugin: CAPPlugin, CAPBridgedPlugin {
     }
 
     private func beginRecording(_ call: CAPPluginCall) {
+        speechTask?.cancel()
+        speechTask = nil
+        speechRecognizer = nil
         let session = AVAudioSession.sharedInstance()
         do {
             try session.setCategory(.playAndRecord, mode: .default, options: [.defaultToSpeaker])
