@@ -124,6 +124,22 @@ jobs:
           test -d ios || npx cap add ios 2>&1 | tee "$RUNNER_TEMP/cap-add.log"
           npx cap sync ios 2>&1 | tee "$RUNNER_TEMP/cap-sync.log"
 
+      - name: Verify the local voice plugin is registered
+        working-directory: apps/ios-shell
+        run: |
+          set -euo pipefail
+          test -f node_modules/voice-recorder/ios/Plugin/VoiceRecorderPlugin.swift
+          grep -q "pod 'VoiceRecorder'" ios/App/Podfile
+          python3 - <<'PY'
+          import json, sys
+          with open('ios/App/App/capacitor.config.json', encoding='utf-8') as f:
+              config = json.load(f)
+          class_list = config.get('packageClassList', [])
+          print('packageClassList:', class_list)
+          if 'VoiceRecorderPlugin' not in class_list:
+              sys.exit('VoiceRecorderPlugin is missing from capacitor.config.json')
+          PY
+
       - name: Apply the app icon and splash
         working-directory: apps/ios-shell
         run: |
@@ -137,7 +153,11 @@ jobs:
           set -euo pipefail
           PLIST="ios/App/App/Info.plist"
           /usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString 9.9.18" "$PLIST"
-          /usr/libexec/PlistBuddy -c "Set :CFBundleVersion 1012" "$PLIST"
+          /usr/libexec/PlistBuddy -c "Set :CFBundleVersion 1014" "$PLIST"
+          # The voice recorder plugin calls the microphone; iOS terminates the
+          # app on the first permission request without this usage string.
+          /usr/libexec/PlistBuddy -c "Set :NSMicrophoneUsageDescription 用于长按输入框进行语音输入" "$PLIST" 2>/dev/null || \
+            /usr/libexec/PlistBuddy -c "Add :NSMicrophoneUsageDescription string 用于长按输入框进行语音输入" "$PLIST"
           /usr/libexec/PlistBuddy -c "Set :UIUserInterfaceStyle Light" "$PLIST" 2>/dev/null || \
             /usr/libexec/PlistBuddy -c "Add :UIUserInterfaceStyle string Light" "$PLIST"
           # UIKit's own UI (the file-picker action sheet, permission alerts)
@@ -279,6 +299,12 @@ jobs:
           IPA_BUNDLE_ID=$(/usr/libexec/PlistBuddy -c "Print :CFBundleIdentifier" "$APP_DIR/Info.plist")
           echo "bundle id: $IPA_BUNDLE_ID"
           test "$IPA_BUNDLE_ID" = "$BUNDLE_ID"
+          IPA_BUILD=$(/usr/libexec/PlistBuddy -c "Print :CFBundleVersion" "$APP_DIR/Info.plist")
+          echo "build number: $IPA_BUILD"
+          test "$IPA_BUILD" = "1014"
+          MIC_USAGE=$(/usr/libexec/PlistBuddy -c "Print :NSMicrophoneUsageDescription" "$APP_DIR/Info.plist")
+          echo "microphone usage: $MIC_USAGE"
+          test -n "$MIC_USAGE"
           test -d "$APP_DIR/_CodeSignature"
           security cms -D -i "$APP_DIR/embedded.mobileprovision" > "$RUNNER_TEMP/embedded.plist"
           /usr/libexec/PlistBuddy -c "Print :UUID" "$RUNNER_TEMP/embedded.plist" > "$RUNNER_TEMP/embedded-uuid"

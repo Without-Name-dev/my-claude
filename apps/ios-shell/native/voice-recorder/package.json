@@ -1,0 +1,20 @@
+{
+  "name": "voice-recorder",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Native voice recorder plugin for the My Claude iOS shell",
+  "license": "MIT",
+  "author": "My Claude",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/Without-Name-dev/my-claude.git"
+  },
+  "capacitor": {
+    "ios": {
+      "src": "ios"
+    }
+  },
+  "files": [
+    "ios"
+  ]
+}
