@@ -1,6 +1,11 @@
 import Foundation
 import AVFoundation
+import Speech
 import Capacitor
+
+private final class SpeechRecognitionState: @unchecked Sendable {
+    var finished = false
+}
 
 /**
  Native voice recorder.
@@ -28,6 +33,8 @@ public class VoiceRecorderPlugin: CAPPlugin, CAPBridgedPlugin {
 
     private var audioRecorder: AVAudioRecorder?
     private var recordingURL: URL?
+    private var speechRecognizer: SFSpeechRecognizer?
+    private var speechTask: SFSpeechRecognitionTask?
 
     // MARK: - Plugin methods
 
@@ -62,16 +69,29 @@ public class VoiceRecorderPlugin: CAPPlugin, CAPBridgedPlugin {
             self.recordingURL = nil
             self.deactivateSession()
 
-            do {
-                let data = try Data(contentsOf: fileURL)
+            // Recognize with iOS Speech first: the server-side SiliconFlow
+            // round-trip measured ~23.5 s, while Apple's Speech framework
+            // finishes a short clip in about a second. Keep the base64
+            // fallback for devices/locales where Speech is unavailable or
+            // denied.
+            let data = try? Data(contentsOf: fileURL)
+            self.transcribeWithSpeech(fileURL: fileURL) { text in
                 try? FileManager.default.removeItem(at: fileURL)
+                if let text, !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    call.resolve([
+                        "text": text,
+                        "mimeType": "audio/mp4"
+                    ])
+                    return
+                }
+                guard let data else {
+                    call.reject("读取录音文件失败")
+                    return
+                }
                 call.resolve([
                     "base64": data.base64EncodedString(),
                     "mimeType": "audio/mp4"
                 ])
-            } catch {
-                try? FileManager.default.removeItem(at: fileURL)
-                call.reject("读取录音文件失败：\(error.localizedDescription)")
             }
         }
     }
@@ -80,6 +100,9 @@ public class VoiceRecorderPlugin: CAPPlugin, CAPBridgedPlugin {
         DispatchQueue.main.async {
             self.audioRecorder?.stop()
             self.audioRecorder = nil
+            self.speechTask?.cancel()
+            self.speechTask = nil
+            self.speechRecognizer = nil
             if let fileURL = self.recordingURL {
                 try? FileManager.default.removeItem(at: fileURL)
             }
@@ -144,6 +167,50 @@ public class VoiceRecorderPlugin: CAPPlugin, CAPBridgedPlugin {
             try? session.setActive(false, options: .notifyOthersOnDeactivation)
             try? FileManager.default.removeItem(at: fileURL)
             call.reject("无法初始化录音器：\(error.localizedDescription)")
+        }
+    }
+
+    private func transcribeWithSpeech(fileURL: URL, completion: @escaping (String?) -> Void) {
+        guard let recognizer = SFSpeechRecognizer(locale: Locale(identifier: "zh-CN")) else {
+            completion(nil)
+            return
+        }
+        speechRecognizer = recognizer
+        SFSpeechRecognizer.requestAuthorization { status in
+            DispatchQueue.main.async {
+                guard status == .authorized, recognizer.isAvailable else {
+                    self.speechTask = nil
+                    self.speechRecognizer = nil
+                    completion(nil)
+                    return
+                }
+                let request = SFSpeechURLRecognitionRequest(url: fileURL)
+                request.shouldReportPartialResults = false
+                request.taskHint = .dictation
+                let state = SpeechRecognitionState()
+                let finish: (String?) -> Void = { text in
+                    DispatchQueue.main.async {
+                        guard !state.finished else { return }
+                        state.finished = true
+                        self.speechTask = nil
+                        self.speechRecognizer = nil
+                        completion(text)
+                    }
+                }
+                self.speechTask = recognizer.recognitionTask(with: request) { result, error in
+                    if let result, result.isFinal {
+                        finish(result.bestTranscription.formattedString)
+                    } else if error != nil {
+                        finish(nil)
+                    }
+                }
+                DispatchQueue.main.asyncAfter(deadline: .now() + 8.0) {
+                    if !state.finished {
+                        self.speechTask?.cancel()
+                        finish(nil)
+                    }
+                }
+            }
         }
     }
 
