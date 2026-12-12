@@ -120,7 +120,7 @@ jobs:
       - name: Add the iOS platform
         working-directory: apps/ios-shell
         run: |
-          set -x
+          set -x -o pipefail
           test -d ios || npx cap add ios 2>&1 | tee "$RUNNER_TEMP/cap-add.log"
           npx cap sync ios 2>&1 | tee "$RUNNER_TEMP/cap-sync.log"
 
@@ -129,6 +129,7 @@ jobs:
         run: |
           set -euo pipefail
           test -f node_modules/voice-recorder/ios/Plugin/VoiceRecorderPlugin.swift
+          test -f ios/App/App.xcworkspace/contents.xcworkspacedata
           grep -q "pod 'VoiceRecorder'" ios/App/Podfile
           python3 - <<'PY'
           import json, sys

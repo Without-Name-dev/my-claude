@@ -15,6 +15,7 @@
     }
   },
   "files": [
-    "ios"
+    "ios",
+    "VoiceRecorder.podspec"
   ]
 }
