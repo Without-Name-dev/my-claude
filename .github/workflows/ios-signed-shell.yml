@@ -137,7 +137,7 @@ jobs:
           set -euo pipefail
           PLIST="ios/App/App/Info.plist"
           /usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString 9.9.18" "$PLIST"
-          /usr/libexec/PlistBuddy -c "Set :CFBundleVersion 1012" "$PLIST"
+          /usr/libexec/PlistBuddy -c "Set :CFBundleVersion 1013" "$PLIST"
           /usr/libexec/PlistBuddy -c "Set :UIUserInterfaceStyle Light" "$PLIST" 2>/dev/null || \
             /usr/libexec/PlistBuddy -c "Add :UIUserInterfaceStyle string Light" "$PLIST"
           # UIKit's own UI (the file-picker action sheet, permission alerts)
