@@ -12,8 +12,8 @@ const config: CapacitorConfig = {
   appName: 'My Claude',
   webDir: 'www',
   server: {
-    url: 'http://8.166.138.207/code/',
-    cleartext: true,
+    url: 'https://8.166.138.207/code/',
+    cleartext: false,
     allowNavigation: ['8.166.138.207'],
   },
   ios: {
