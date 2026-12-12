@@ -10,6 +10,7 @@
   "dependencies": {
     "@capacitor/core": "^7.0.0",
     "@capacitor/ios": "^7.0.0",
-    "@capacitor/keyboard": "^7.0.6"
+    "@capacitor/keyboard": "^7.0.6",
+    "voice-recorder": "file:./native/voice-recorder"
   }
 }
