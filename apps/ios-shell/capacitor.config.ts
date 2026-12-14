@@ -12,20 +12,29 @@ const config: CapacitorConfig = {
   appName: 'My Claude',
   webDir: 'www',
   server: {
-    url: 'http://8.166.138.207/code/',
-    cleartext: true,
+    url: 'https://8.166.138.207/code/',
     allowNavigation: ['8.166.138.207'],
+    errorPath: 'index.html',
   },
   ios: {
     // The web page owns the safe-area insets and the keyboard layout.
     contentInset: 'never',
-    backgroundColor: '#ffffff',
+    backgroundColor: '#EFEEE9',
   },
   plugins: {
     Keyboard: {
       resize: 'none',
       style: 'LIGHT',
       resizeOnFullScreen: false,
+    },
+    SplashScreen: {
+      launchShowDuration: 4000,
+      launchAutoHide: true,
+      backgroundColor: '#EFEEE9',
+      showSpinner: false,
+      fadeOutDuration: 200,
+      splashFullScreen: true,
+      splashImmersive: false,
     },
   },
 }
