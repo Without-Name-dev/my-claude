@@ -1,0 +1,62 @@
+name: ClaudeRemote
+options:
+  bundleIdPrefix: app.eggplant3398
+  deploymentTarget:
+    iOS: "14.0"
+  createIntermediateGroups: true
+
+settings:
+  base:
+    MARKETING_VERSION: "9.9.20"
+    CURRENT_PROJECT_VERSION: "1018"
+    DEVELOPMENT_TEAM: "DRZW96XQYC"
+
+targets:
+  ClaudeRemote:
+    type: application
+    platform: iOS
+    deploymentTarget: "14.0"
+    sources:
+      - path: Sources
+      - path: Assets.xcassets
+    # Keep the plist out of `sources`; otherwise Xcode sees two build commands
+    # producing the same Info.plist.
+    info:
+      path: Info.plist
+      properties:
+        CFBundleDisplayName: CC Fusion
+        CFBundleName: CC Fusion
+        CFBundleShortVersionString: "$(MARKETING_VERSION)"
+        CFBundleVersion: "$(CURRENT_PROJECT_VERSION)"
+        CFBundlePackageType: APPL
+        LSRequiresIPhoneOS: true
+        # A real launch screen opts the app into native-resolution rendering.
+        # Without it iOS runs the app letterboxed with black bars and a zoomed
+        # web viewport. The mark keeps the launch screen from reading as a
+        # blank white page and lines up with the in-app splash.
+        UILaunchScreen:
+          UIColorName: LaunchBackground
+          UIImageName: LaunchMark
+        UIRequiresFullScreen: true
+        UISupportedInterfaceOrientations:
+          - UIInterfaceOrientationPortrait
+          - UIInterfaceOrientationLandscapeLeft
+          - UIInterfaceOrientationLandscapeRight
+        CADisableMinimumFrameDurationOnPhone: true
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: app.eggplant3398.jade5994
+        TARGETED_DEVICE_FAMILY: "1,2"
+        # Older signers do not understand Xcode 26 chained fixups.
+        OTHER_LDFLAGS: "-Wl,-no_fixup_chains"
+        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
+
+schemes:
+  ClaudeRemote:
+    build:
+      targets:
+        ClaudeRemote: all
+    run:
+      config: Debug
+    archive:
+      config: Release

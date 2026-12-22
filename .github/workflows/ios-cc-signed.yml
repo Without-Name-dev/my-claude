@@ -1,0 +1,294 @@
+name: iOS signed CC Fusion IPA
+
+# Builds the dependency-free native shell (ios/ios-native) and signs it with
+# the ad-hoc distribution certificate/profile stored in repository secrets, so
+# the provisioned device can install the .ipa without Sideloadly.
+#
+# Required repository secrets (distribution material for team DRZW96XQYC,
+# App ID app.eggplant3398.jade5994):
+#   SHELL_BUILD_CERTIFICATE_BASE64     base64 of the .p12 (certificate + key)
+#   SHELL_P12_PASSWORD                 password for that .p12
+#   SHELL_PROVISIONING_PROFILE_BASE64  base64 of the .mobileprovision
+#   SHELL_KEYCHAIN_PASSWORD            any random string for the temp keychain
+#
+# Layout: this draft assumes the CC workspace root is the repository root and
+# the native shell lives in ios/ios-native. If ios/ becomes its own repository
+# root, change working-directory and the trigger paths to ios-native.
+#
+# The shell keeps loading the deployed web UI over HTTPS, so the phone and the
+# browser share the same page and the same /web API.
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "ios/ios-native/**"
+      - "ios/workflows/ios-cc-signed.yml"
+      - ".github/workflows/ios-cc-signed.yml"
+  workflow_dispatch:
+    inputs:
+      runner:
+        description: "macOS runner label (macos-15-intel / macos-26 / macos-latest)"
+        required: false
+        default: "macos-15-intel"
+
+permissions:
+  contents: write
+  checks: write
+
+concurrency:
+  group: ios-cc-signed
+  cancel-in-progress: false
+
+env:
+  APP_NAME: "CC Fusion"
+  BUNDLE_ID: "app.eggplant3398.jade5994"
+  TEAM_ID: "DRZW96XQYC"
+  MARKETING_VERSION: "9.9.20"
+  BUILD_NUMBER: "1018"
+
+jobs:
+  build:
+    runs-on: ${{ inputs.runner || 'macos-15-intel' }}
+    timeout-minutes: 45
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Select newest Xcode
+        run: |
+          echo "Installed Xcodes:"
+          ls -d /Applications/Xcode*.app 2>/dev/null || true
+          NEWEST=$(ls -d /Applications/Xcode*.app 2>/dev/null | sort -V | tail -1)
+          if [ -n "$NEWEST" ]; then sudo xcode-select -s "$NEWEST"; fi
+          xcodebuild -version
+
+      - name: Install XcodeGen
+        run: command -v xcodegen >/dev/null 2>&1 || brew install xcodegen
+
+      - name: Verify source configuration
+        working-directory: ios/ios-native
+        run: |
+          set -euo pipefail
+          grep -q "PRODUCT_BUNDLE_IDENTIFIER: $BUNDLE_ID" project.yml
+          grep -q "MARKETING_VERSION: \"$MARKETING_VERSION\"" project.yml
+          grep -q "CURRENT_PROJECT_VERSION: \"$BUILD_NUMBER\"" project.yml
+          grep -q "CFBundleDisplayName: $APP_NAME" project.yml
+          grep -q "DEVELOPMENT_TEAM: \"$TEAM_ID\"" project.yml
+          grep -q "https://8.166.138.207/code/" Sources/main.m
+          ! grep -q "http://8.166.138.207/code/" Sources/main.m
+          ! grep -q "NSAllowsArbitraryLoads" project.yml
+          echo "source configuration matches $APP_NAME $MARKETING_VERSION ($BUILD_NUMBER), $BUNDLE_ID / $TEAM_ID"
+
+      - name: Install the signing assets
+        env:
+          BUILD_CERTIFICATE_BASE64: ${{ secrets.SHELL_BUILD_CERTIFICATE_BASE64 }}
+          P12_PASSWORD: ${{ secrets.SHELL_P12_PASSWORD }}
+          PROVISIONING_PROFILE_BASE64: ${{ secrets.SHELL_PROVISIONING_PROFILE_BASE64 }}
+          KEYCHAIN_PASSWORD: ${{ secrets.SHELL_KEYCHAIN_PASSWORD }}
+        run: |
+          set -euo pipefail
+          test -n "$BUILD_CERTIFICATE_BASE64"
+          test -n "$P12_PASSWORD"
+          test -n "$PROVISIONING_PROFILE_BASE64"
+          test -n "$KEYCHAIN_PASSWORD"
+          CERT_PATH="$RUNNER_TEMP/cc-fusion-cert.p12"
+          PROFILE_PATH="$RUNNER_TEMP/cc-fusion-profile.mobileprovision"
+          export CERT_PATH PROFILE_PATH
+          python3 -c 'import base64, os; open(os.environ["CERT_PATH"], "wb").write(base64.b64decode(os.environ["BUILD_CERTIFICATE_BASE64"]))'
+          python3 -c 'import base64, os; open(os.environ["PROFILE_PATH"], "wb").write(base64.b64decode(os.environ["PROVISIONING_PROFILE_BASE64"]))'
+          file "$CERT_PATH" "$PROFILE_PATH"
+          wc -c "$CERT_PATH" "$PROFILE_PATH"
+
+          security cms -D -i "$PROFILE_PATH" > "$RUNNER_TEMP/profile.plist"
+          APP_ID=$(/usr/libexec/PlistBuddy -c "Print :Entitlements:application-identifier" "$RUNNER_TEMP/profile.plist")
+          echo "profile application-identifier: $APP_ID"
+          test "$APP_ID" = "$TEAM_ID.$BUNDLE_ID"
+          PROFILE_TEAM=$(/usr/libexec/PlistBuddy -c "Print :TeamIdentifier:0" "$RUNNER_TEMP/profile.plist")
+          echo "profile team: $PROFILE_TEAM"
+          test "$PROFILE_TEAM" = "$TEAM_ID"
+          GET_TASK_ALLOW=$(/usr/libexec/PlistBuddy -c "Print :Entitlements:get-task-allow" "$RUNNER_TEMP/profile.plist")
+          echo "profile get-task-allow: $GET_TASK_ALLOW"
+          test "$GET_TASK_ALLOW" = "false"
+          UUID=$(/usr/libexec/PlistBuddy -c "Print :UUID" "$RUNNER_TEMP/profile.plist")
+          test -n "$UUID"
+          echo "PROFILE_UUID=$UUID" >> "$GITHUB_ENV"
+
+          KEYCHAIN="$RUNNER_TEMP/cc-fusion-signing.keychain-db"
+          security create-keychain -p "$KEYCHAIN_PASSWORD" "$KEYCHAIN"
+          security set-keychain-settings -lut 21600 "$KEYCHAIN"
+          security unlock-keychain -p "$KEYCHAIN_PASSWORD" "$KEYCHAIN"
+          security import "$CERT_PATH" -P "$P12_PASSWORD" -A -t cert -f pkcs12 -k "$KEYCHAIN"
+          security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$KEYCHAIN_PASSWORD" "$KEYCHAIN" >/dev/null
+          security list-keychain -d user -s "$KEYCHAIN" $(security list-keychains -d user | tr -d '"')
+
+          mkdir -p "$HOME/Library/MobileDevice/Provisioning Profiles"
+          cp "$PROFILE_PATH" "$HOME/Library/MobileDevice/Provisioning Profiles/$UUID.mobileprovision"
+
+          IDENTITY=$(security find-identity -v -p codesigning "$KEYCHAIN" | sed -n 's/.*"\(.*\)"/\1/p' | head -1)
+          if [ -z "$IDENTITY" ]; then
+            IDENTITY=$(security find-identity -p codesigning "$KEYCHAIN" | sed -n 's/.*"\(.*\)"/\1/p' | head -1)
+          fi
+          test -n "$IDENTITY"
+          echo "SIGN_IDENTITY=$IDENTITY" >> "$GITHUB_ENV"
+          echo "signing identity: $IDENTITY"
+
+      - name: Generate the project
+        working-directory: ios/ios-native
+        run: |
+          xcodegen generate
+          ls -la
+          xcodebuild -list -project ClaudeRemote.xcodeproj
+
+      - name: Archive (manual signing)
+        working-directory: ios/ios-native
+        run: |
+          set -uo pipefail
+          BUILD_LOG="$RUNNER_TEMP/cc-fusion-archive.log"
+          set +e
+          xcodebuild \
+            -project ClaudeRemote.xcodeproj \
+            -scheme ClaudeRemote \
+            -configuration Release \
+            -sdk iphoneos \
+            -destination 'generic/platform=iOS' \
+            -archivePath build/CCFusion.xcarchive \
+            CODE_SIGN_STYLE=Manual \
+            CODE_SIGN_IDENTITY="$SIGN_IDENTITY" \
+            DEVELOPMENT_TEAM="$TEAM_ID" \
+            PROVISIONING_PROFILE_SPECIFIER="$PROFILE_UUID" \
+            CODE_SIGNING_ALLOWED=YES \
+            CODE_SIGNING_REQUIRED=YES \
+            archive 2>&1 | tee "$BUILD_LOG"
+          BUILD_STATUS=${PIPESTATUS[0]}
+          set -e
+          if [ "$BUILD_STATUS" -ne 0 ]; then
+            while IFS= read -r line; do
+              echo "::error::$line"
+            done < <(grep -E '(^|[[:space:]])error:|fatal error:' "$BUILD_LOG" | tail -n 40)
+          fi
+          exit "$BUILD_STATUS"
+
+      - name: Publish build errors
+        if: failure()
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          {
+            echo "commit ${GITHUB_SHA}"
+            LOG="${RUNNER_TEMP}/cc-fusion-archive.log"
+            if [ -f "$LOG" ]; then
+              echo "===== xcodebuild (last 160 lines) ====="
+              tail -n 160 "$LOG" || true
+            fi
+          } > errors.txt
+          wc -l errors.txt
+          gh release delete ios-cc-build-errors --yes --cleanup-tag >/dev/null 2>&1 || true
+          gh release create ios-cc-build-errors errors.txt \
+            --title "iOS CC Fusion build errors" \
+            --notes "Diagnostics from the most recent failed signed CC Fusion build"
+
+      - name: Export signed IPA
+        working-directory: ios/ios-native
+        run: |
+          set -euo pipefail
+          cat > ExportOptions.plist <<PLIST
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0">
+          <dict>
+            <key>method</key>
+            <string>release-testing</string>
+            <key>signingStyle</key>
+            <string>manual</string>
+            <key>teamID</key>
+            <string>$TEAM_ID</string>
+            <key>compileBitcode</key>
+            <false/>
+            <key>stripSwiftSymbols</key>
+            <true/>
+            <key>provisioningProfiles</key>
+            <dict>
+              <key>$BUNDLE_ID</key>
+              <string>$PROFILE_UUID</string>
+            </dict>
+          </dict>
+          </plist>
+          PLIST
+          rm -rf out && mkdir -p out
+          xcodebuild -exportArchive \
+            -archivePath build/CCFusion.xcarchive \
+            -exportPath out \
+            -exportOptionsPlist ExportOptions.plist
+          ls -lh out/
+          IPA=$(find out -maxdepth 1 -name '*.ipa' | head -1)
+          test -n "$IPA"
+          echo "IPA_PATH=$PWD/$IPA" >> "$GITHUB_ENV"
+
+      - name: Verify signed IPA
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/verify"
+          unzip -oq "$IPA_PATH" -d "$RUNNER_TEMP/verify"
+          APP_DIR=$(find "$RUNNER_TEMP/verify/Payload" -maxdepth 1 -name '*.app' | head -1)
+          test -n "$APP_DIR"
+          PLIST="$APP_DIR/Info.plist"
+
+          IPA_BUNDLE_ID=$(/usr/libexec/PlistBuddy -c "Print :CFBundleIdentifier" "$PLIST")
+          echo "bundle id: $IPA_BUNDLE_ID"
+          test "$IPA_BUNDLE_ID" = "$BUNDLE_ID"
+
+          IPA_NAME=$(/usr/libexec/PlistBuddy -c "Print :CFBundleDisplayName" "$PLIST")
+          echo "display name: $IPA_NAME"
+          test "$IPA_NAME" = "$APP_NAME"
+
+          IPA_VERSION=$(/usr/libexec/PlistBuddy -c "Print :CFBundleShortVersionString" "$PLIST")
+          echo "version: $IPA_VERSION"
+          test "$IPA_VERSION" = "$MARKETING_VERSION"
+
+          IPA_BUILD=$(/usr/libexec/PlistBuddy -c "Print :CFBundleVersion" "$PLIST")
+          echo "build number: $IPA_BUILD"
+          test "$IPA_BUILD" = "$BUILD_NUMBER"
+
+          if /usr/libexec/PlistBuddy -c "Print :NSAppTransportSecurity" "$PLIST" >/dev/null 2>&1; then
+            echo "::error::NSAppTransportSecurity must not be present in the HTTPS-only build"
+            exit 1
+          fi
+
+          EXEC_NAME=$(/usr/libexec/PlistBuddy -c "Print :CFBundleExecutable" "$PLIST")
+          strings "$APP_DIR/$EXEC_NAME" | grep -Fq "https://8.166.138.207/code/"
+          if strings "$APP_DIR/$EXEC_NAME" | grep -Fq "http://8.166.138.207/code/"; then
+            echo "::error::binary still contains the plain-HTTP URL"
+            exit 1
+          fi
+
+          test -d "$APP_DIR/_CodeSignature"
+          security cms -D -i "$APP_DIR/embedded.mobileprovision" > "$RUNNER_TEMP/embedded.plist"
+          /usr/libexec/PlistBuddy -c "Print :UUID" "$RUNNER_TEMP/embedded.plist" > "$RUNNER_TEMP/embedded-uuid"
+          echo "embedded profile: $(cat "$RUNNER_TEMP/embedded-uuid")"
+          test "$(cat "$RUNNER_TEMP/embedded-uuid")" = "$PROFILE_UUID"
+
+          codesign -dv "$APP_DIR" 2> "$RUNNER_TEMP/codesign.txt" || true
+          cat "$RUNNER_TEMP/codesign.txt"
+          grep -q "TeamIdentifier=$TEAM_ID" "$RUNNER_TEMP/codesign.txt"
+          codesign --verify --strict "$APP_DIR"
+
+      - name: Upload signed IPA artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: CCFusion-signed-ipa
+          path: ${{ env.IPA_PATH }}
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: Publish signed IPA as a release asset
+        working-directory: ios/ios-native
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          cp "$IPA_PATH" out/CCFusion-signed.ipa
+          gh release delete ios-cc-signed-latest --yes --cleanup-tag >/dev/null 2>&1 || true
+          gh release create ios-cc-signed-latest out/CCFusion-signed.ipa \
+            --title "iOS signed CC Fusion IPA (latest)" \
+            --notes "Signed CC Fusion native shell built from ${GITHUB_SHA} on $(date -u +%Y-%m-%dT%H:%M:%SZ). Install on the provisioned device only (Ad Hoc profile)."
