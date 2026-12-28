@@ -17,14 +17,14 @@
 static UIColor *CCRBackgroundColor(void) {
   return [UIColor colorWithDynamicProvider:^UIColor *(UITraitCollection *trait) {
     if (trait.userInterfaceStyle == UIUserInterfaceStyleDark) {
-      return [UIColor colorWithRed:17.0 / 255.0
-                             green:16.0 / 255.0
-                              blue:15.0 / 255.0
+      return [UIColor colorWithRed:10.0 / 255.0
+                             green:10.0 / 255.0
+                              blue:10.0 / 255.0
                              alpha:1.0];
     }
-    return [UIColor colorWithRed:248.0 / 255.0
-                           green:247.0 / 255.0
-                            blue:245.0 / 255.0
+    return [UIColor colorWithRed:255.0 / 255.0
+                           green:255.0 / 255.0
+                            blue:255.0 / 255.0
                            alpha:1.0];
   }];
 }
@@ -60,10 +60,18 @@ static UIColor *CCRMutedTextColor(void) {
 }
 
 static UIColor *CCRBrandColor(void) {
-  return [UIColor colorWithRed:217.0 / 255.0
-                         green:119.0 / 255.0
-                          blue:87.0 / 255.0
-                         alpha:1.0];
+  return [UIColor colorWithDynamicProvider:^UIColor *(UITraitCollection *trait) {
+    if (trait.userInterfaceStyle == UIUserInterfaceStyleDark) {
+      return [UIColor colorWithRed:250.0 / 255.0
+                             green:250.0 / 255.0
+                              blue:250.0 / 255.0
+                             alpha:1.0];
+    }
+    return [UIColor colorWithRed:13.0 / 255.0
+                           green:13.0 / 255.0
+                            blue:13.0 / 255.0
+                           alpha:1.0];
+  }];
 }
 
 /// Pauses gameplay-style animation for users who asked for less motion.

@@ -3,6 +3,9 @@
   "private": true,
   "version": "0.1.0",
   "description": "Capacitor iOS shell for the Remote Control Server web UI",
+  "scripts": {
+    "test": "bun test"
+  },
   "devDependencies": {
     "@capacitor/cli": "^7.0.0",
     "typescript": "^5.9.3"
